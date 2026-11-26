@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<REPO_ROOT>/scripts/codex-notify.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<REPO_ROOT>/scripts/codex-notify.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
