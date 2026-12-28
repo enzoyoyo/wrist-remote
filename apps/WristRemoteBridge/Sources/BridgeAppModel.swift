@@ -33,8 +33,25 @@ final class BridgeAppModel: ObservableObject {
     @Published private(set) var tailnetStatus: WristRemoteServer.TailnetStatus = .disabled
     @Published private(set) var tailnetAccessEnabled: Bool
     @Published private(set) var directBridgeConfiguration: WristDirectBridgeConfiguration?
+    @Published private(set) var hasPairing = false
+    // Retain just the timestamp while the bridge is open, never the receipt or device name.
+    @Published private(set) var lastRelayedWatchReturn: Date?
     @Published private(set) var connectedClients: [WristRemoteClientSnapshot] = []
     @Published var pairingRequest: PairingRequest?
+    @Published private(set) var phonePairingLink: URL?
+    @Published private(set) var isPaused = false
+    @Published private(set) var revokingDevices = false
+    @Published private(set) var didRevokeDevices = false
+    @Published private(set) var activeProfile: WatchActionProfileWire?
+    @Published private(set) var inputReceipt: BridgeInputReceipt?
+    @Published private(set) var checkingConnection = false
+    @Published private(set) var checkedConnectionAt: Date?
+    @Published private(set) var audioCheckedAt: Date?
+    @Published private(set) var speechRequestInProgress = false
+    let isPreview: Bool
+    let reading: BridgeReadingCoordinator
+    let recordings: BridgeRecordings
+    private var recheckTask: Task<Void, Never>?
     @Published var operationError: String?
 
     private let preferences: BridgePreferences
@@ -127,12 +144,85 @@ final class BridgeAppModel: ObservableObject {
     private let recordingLibrary = WristRecordingLibrary()
     private let liveAudioOutput = WristLiveAudioOutput()
 
-    func refreshAudioOutputs() { audioOutputDevices = WristAudioOutputDevice.selectableOutputs() }
-    func showRecordings() {
-        if let lastSavedRecording { NSWorkspace.shared.activateFileViewerSelecting([lastSavedRecording]) }
-        else {
-            try? FileManager.default.createDirectory(at: recordingLibrary.directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            NSWorkspace.shared.open(recordingLibrary.directory)
+    var dashboard: BridgeDashboard {
+        .make(status: serverStatus, paused: isPaused, clients: connectedClients,
+              trusted: isAccessibilityTrusted, hasMapping: activeProfile != nil, hasPairing: hasPairing)
+    }
+
+    var hasPhone: Bool { connectedClients.contains { $0.transport == "TCP" } }
+    var hasDirectWatch: Bool { connectedClients.contains { $0.transport == "HTTP" } }
+    var canPause: Bool { !WristInternetRelayConfiguration.isEnabledForCurrentBuild && speechState.acceptsNewSession }
+
+    func refreshAudioOutputs() {
+        if !isPreview { audioOutputDevices = WristAudioOutputDevice.selectableOutputs() }
+        audioCheckedAt = Date()
+    }
+
+    func mappedAction(_ button: WristRemoteButton, trigger: WristRemoteTrigger) -> String {
+        guard let activeProfile else { return "还未同步" }
+        return bindingTitle(activeProfile.bindings[button.rawValue]?[trigger.rawValue])
+    }
+
+    func clearLastTranscription() { lastTranscription = "" }
+
+    func checkConnection() {
+        guard !checkingConnection, !isPaused else { return }
+        refreshSystemStatus()
+        checkingConnection = true
+        if !isPreview { server.start(tailnetAccessEnabled: tailnetAccessEnabled) }
+        recheckTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            self?.checkingConnection = false
+            self?.checkedConnectionAt = Date()
+        }
+    }
+
+    func revokePairedDevices() async {
+        guard !revokingDevices, !WristInternetRelayConfiguration.isEnabledForCurrentBuild,
+              isPaused || canPause else { return }
+        if !isPaused { setPaused(true) }
+        guard isPaused else { return }
+        revokingDevices = true
+        defer { revokingDevices = false }
+        if isPreview {
+            didRevokeDevices = true
+        } else {
+            didRevokeDevices = await withCheckedContinuation { result in
+                server.revokePairingsWhenStopped(using: preferences) { result.resume(returning: $0) }
+            }
+        }
+        if didRevokeDevices { hasPairing = false }
+        if !didRevokeDevices {
+            operationError = "未能确认设备授权已撤销。连接仍然暂停，请解锁钥匙串后重试。"
+        }
+    }
+
+    func setPaused(_ value: Bool) {
+        guard !revokingDevices, value != isPaused, !value || canPause else { return }
+        didRevokeDevices = false
+        isPaused = value
+        if value {
+            recheckTask?.cancel()
+            checkingConnection = false
+            if let request = pairingRequest { resolvePairing(false, requestID: request.id) }
+            voiceStartReservation.cancel()
+            gestureDispatcher.reset()
+            television.disconnect()
+            activeProfile = nil
+            inputReceipt = nil
+            connectedClients = []
+            lastRelayedWatchReturn = nil
+            directBridgeConfiguration = nil
+            phonePairingLink = nil
+            reading.update([])
+            serverStatus = .stopped
+            tailnetStatus = .disabled
+            if !isPreview { server.stop() }
+        } else if isPreview {
+            configurePreview()
+        } else {
+            restorePersistedWatchProfile()
+            checkConnection()
         }
     }
 
@@ -163,6 +253,26 @@ final class BridgeAppModel: ObservableObject {
         isPresentationPreview: Bool = false,
         audioDefaults: UserDefaults? = nil
     ) {
+        self.isPreview = isPresentationPreview
+        self.reading = BridgeReadingCoordinator { [weak server] command, completion in
+            guard let server else {
+                completion(.init(id: command.id, accepted: false, detail: "服务已停止"))
+                return
+            }
+            server.sendReadingControl(command, completion: completion)
+        }
+        #if DEBUG
+        if isPresentationPreview {
+            self.television = WristTelevisionAdapter { _, arguments in
+                .init(status: 0, output: arguments.last == "get-state" ? "device" : "simulated")
+            }
+        } else {
+            self.television = WristTelevisionAdapter()
+        }
+        #else
+        self.television = WristTelevisionAdapter()
+        #endif
+        self.recordings = BridgeRecordings(directory: recordingLibrary.directory, preview: isPresentationPreview)
         let settings = audioDefaults ?? (isPresentationPreview ? UserDefaults(suiteName: "dev.wristremote.presentation-preview")! : .standard)
         self.audioDefaults = settings
         self.selectedAudioOutputUID = settings.string(forKey: "WristRemote.liveAudioOutputUID") ?? ""
@@ -185,6 +295,7 @@ final class BridgeAppModel: ObservableObject {
         let codexConversationLedger = isPresentationPreview ? CodexConversationIdempotencyLedger() : .persistentDefault()
         let codexConversationFingerprintKey = isPresentationPreview ? nil : CodexConversationFingerprintKeyStore.loadOrCreate()
         self.preferences = preferences
+        self.hasPairing = !isPresentationPreview && !preferences.trustedIdentityFingerprints.isEmpty
         self.server = server
         self.actionEngine = actionEngine ?? WatchActionEngine()
         self.gestureDispatcher = gestureDispatcher ?? WatchGestureDispatcher()
@@ -218,14 +329,62 @@ final class BridgeAppModel: ObservableObject {
         configureComponents()
         restorePersistedWatchProfile()
         configureCodexBridge()
+        if isPresentationPreview { configurePreview() }
+    }
+
+    private func configurePreview() {
+        #if DEBUG
+        serverStatus = .ready
+        isAccessibilityTrusted = false
+        speechAuthorization = .notDetermined
+        let key = P256.Signing.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
+        directBridgeConfiguration = .init(endpoint: "http://192.168.1.20:60929/v1/bridge",
+                                          serverIdentityPublicKey: key, serverName: "示例 Mac")
+        phonePairingLink = BridgePhonePairingLink.make(configuration: directBridgeConfiguration)
+        if ProcessInfo.processInfo.arguments.contains("--preview-approval") {
+            pairingRequest = PairingRequest(deviceName: "示例 iPhone", pairingCode: "580317", fingerprint: nil) { [weak self] allowed in
+                guard let self, allowed, !self.isPaused else { return }
+                self.serverStatus = .connected("示例 iPhone")
+                self.connectedClients = [.init(id: "approved", name: "示例 iPhone", role: "companion", transport: "TCP")]
+            }
+        }
+        if ProcessInfo.processInfo.arguments.contains("--preview-television") {
+            Task { @MainActor [weak self] in
+                guard let self, !self.isPaused else { return }
+                await self.television.connect(.init(name: "示例电视", address: "192.168.1.22:5555", executablePath: "/preview/adb"))
+            }
+        }
+        if ProcessInfo.processInfo.arguments.contains("--preview-reading") { reading.installSample() }
+        if ProcessInfo.processInfo.arguments.contains("--preview-connected") {
+            serverStatus = .connected("iPhone")
+            connectedClients = [.init(id: "fixture", name: "示例 iPhone", role: "companion", transport: "TCP")]
+            isAccessibilityTrusted = true
+            speechAuthorization = .authorized
+            let defaults: [WristRemoteButton: WatchActionKindWire] = [
+                .power: .showDesktop, .up: .arrowUp, .left: .arrowLeft, .ok: .returnKey,
+                .right: .arrowRight, .down: .arrowDown, .back: .escape, .volumeUp: .volumeUp,
+                .home: .appSwitcher, .volumeDown: .volumeDown, .menu: .contextMenu, .tv: .playPause
+            ]
+            var bindings: [String: [String: WatchActionBindingWire]] = [:]
+            for button in WristRemoteButton.allCases {
+                bindings[button.rawValue] = [
+                    "singleClick": .init(action: defaults[button] ?? .disabled),
+                    "doubleClick": .init(action: button == .ok ? .commandReturn : .disabled),
+                    "longPress": .init(action: button == .ok ? .playPause : .disabled)
+                ]
+            }
+            activeProfile = .init(revision: 1, bindings: bindings)
+        }
+        #endif
     }
 
     var statusTitle: String {
+        if isPaused { return "连接已暂停" }
         switch serverStatus {
         case .stopped: return "未启动"
         case .loadingIdentity: return "正在读取安全身份"
         case .starting: return "正在启动"
-        case .ready: return "等待 Wrist Remote"
+        case .ready: return "等待设备连接"
         case let .connected(name): return "已连接 · \(name)"
         case .identityUnavailable: return "安全身份不可用"
         case .failed: return "启动失败"
@@ -241,9 +400,9 @@ final class BridgeAppModel: ObservableObject {
         case .starting:
             return "正在发布独立的本地网络服务。"
         case .ready:
-            return "只接受 Wrist Remote iPhone 与 Apple Watch。"
+            return "只接受已配对的 iPhone、iPad 和 Apple Watch。"
         case .connected:
-            return "手机与 Apple Watch 共用独立映射；仅接受已配对设备。"
+            return "手机与 Apple Watch 共用按键设置。仅接受已配对设备。"
         case let .identityUnavailable(detail):
             return detail
         case let .failed(detail):
@@ -304,7 +463,7 @@ final class BridgeAppModel: ObservableObject {
         case .starting:
             return "只在 Tailscale 隧道地址的 60927 端口启动独立监听。"
         case .ready:
-            return "只接受 Tailnet 来源，并继续要求 Wrist Remote 配对与会话加密。"
+            return "只接受 Tailnet 来源，设备仍需配对，通信全程加密。"
         case let .failed(detail):
             return "私有监听暂不可用：\(detail)"
         }
@@ -334,6 +493,7 @@ final class BridgeAppModel: ObservableObject {
     }
 
     func start() {
+        guard !isPreview else { return }
         guard !hasStarted else {
             refreshSystemStatus()
             return
@@ -365,30 +525,51 @@ final class BridgeAppModel: ObservableObject {
     }
 
     func refreshSystemStatus() {
+        guard !isPreview else { return }
         isAccessibilityTrusted = WatchActionEngine.isAccessibilityTrusted
         speechAuthorization = WatchSpeechTranscriber.authorizationStatus
         launchAtLoginStatus = SMAppService.mainApp.status
     }
 
-    func retryServerIdentity() {
-        server.start(tailnetAccessEnabled: tailnetAccessEnabled)
-    }
+    func retryServerIdentity() { checkConnection() }
 
-    func requestAccessibility() {
-        _ = WatchActionEngine.requestAccessibilityAccess()
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(1))
-            self?.refreshSystemStatus()
+    private func openPrivacy(_ pane: String) {
+        guard !isPreview else { return }
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane),
+              NSWorkspace.shared.open(url) else {
+            operationError = "请打开系统设置，在「隐私与安全性」中为「智表」授权。"
+            return
         }
     }
 
+    func requestAccessibility() {
+        guard !isPreview else { isAccessibilityTrusted = true; return }
+        if !WatchActionEngine.isAccessibilityTrusted { _ = WatchActionEngine.requestAccessibilityAccess() }
+        openPrivacy("Privacy_Accessibility")
+        refreshSystemStatus()
+    }
+
     func requestSpeechAuthorization() {
+        guard !speechRequestInProgress else { return }
+        guard !isPreview else { speechAuthorization = .authorized; return }
+        refreshSystemStatus()
+        guard speechAuthorization == .notDetermined else {
+            openPrivacy("Privacy_SpeechRecognition")
+            return
+        }
+        speechRequestInProgress = true
         WatchSpeechTranscriber.requestAuthorization { [weak self] status in
             self?.speechAuthorization = status
+            self?.speechRequestInProgress = false
         }
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
+        guard !isPreview else { launchAtLoginStatus = enabled ? .enabled : .notRegistered; return }
+        if enabled && launchAtLoginStatus == .requiresApproval {
+            SMAppService.openSystemSettingsLoginItems()
+            return
+        }
         do {
             if enabled {
                 try SMAppService.mainApp.register()
@@ -405,10 +586,13 @@ final class BridgeAppModel: ObservableObject {
     func setTailnetAccessEnabled(_ enabled: Bool) {
         preferences.tailnetAccessEnabled = enabled
         tailnetAccessEnabled = enabled
-        server.setTailnetAccessEnabled(enabled)
+        if !isPaused && !isPreview { server.setTailnetAccessEnabled(enabled) }
     }
 
     func followNextCodexThread() {
+        guard !isWaitingForNextCodexThread else { return }
+        isWaitingForNextCodexThread = true
+        if isPreview { return }
         let coordinator = codexCoordinator
         Task { @MainActor [weak self] in
             await coordinator.followNextThread()
@@ -425,49 +609,50 @@ final class BridgeAppModel: ObservableObject {
         }
     }
 
-    func resolvePairing(_ allowed: Bool) {
-        guard let request = pairingRequest else { return }
+    func resolvePairing(_ allowed: Bool, requestID: UUID) {
+        guard let request = pairingRequest, request.id == requestID else { return }
         pairingRequest = nil
-        request.completion(allowed)
+        request.completion(allowed && !isPaused)
     }
 
     func addApplication() {
         let panel = NSOpenPanel()
-        panel.title = "选择供 Apple Watch 打开的 App"
+        panel.title = "选择允许手机与手表打开的 App"
         panel.prompt = "添加"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.application]
-        guard panel.runModal() == .OK,
-              let url = panel.url,
+        guard panel.runModal() == .OK else { return }
+        guard let url = panel.url,
               let bundle = Bundle(url: url),
               let bundleIdentifier = bundle.bundleIdentifier
-        else { return }
+        else { operationError = "无法读取这个 App 的标识，请重新选择。"; return }
 
-        let title = FileManager.default.displayName(atPath: url.path)
-            .replacingOccurrences(of: ".app", with: "")
-        if let existingIndex = applicationProfiles.firstIndex(
-            where: { $0.bundleIdentifier == bundleIdentifier }
-        ) {
-            applicationProfiles[existingIndex].title = title
-            applicationProfiles[existingIndex].applicationPath = url.path
-        } else {
-            applicationProfiles.append(BridgeApplicationProfile(
-                title: title,
-                bundleIdentifier: bundleIdentifier,
-                applicationPath: url.path
-            ))
+        applyApplicationSelection(displayName: FileManager.default.displayName(atPath: url.path),
+                                  bundleIdentifier: bundleIdentifier, path: url.path)
+    }
+
+    func applyApplicationSelection(displayName: String, bundleIdentifier: String, path: String) {
+        guard let updated = BridgePreferences.applicationSelection(
+            displayName: displayName, bundleIdentifier: bundleIdentifier, path: path, existing: applicationProfiles
+        ) else {
+            operationError = "无法添加该 App，请检查名称（最多 80 字）和路径。原有设置已保留。"
+            return
         }
-        persistApplicationsAndInvalidateProfiles()
+        operationError = nil
+        guard updated != applicationProfiles else { return }
+        applicationProfiles = updated
+        persistApplications()
     }
 
     func removeApplication(id: UUID) {
+        guard applicationProfiles.contains(where: { $0.id == id }) else { return }
         applicationProfiles.removeAll { $0.id == id }
-        persistApplicationsAndInvalidateProfiles()
+        persistApplications()
     }
 
-    let television = WristTelevisionAdapter()
+    let television: WristTelevisionAdapter
     private let controlCatalog = WristControlCatalog()
     private func updateControlCatalog() {
         var targets = [WristControlTarget(id: "mac", name: Host.current().localizedName ?? "Mac", kind: .mac,
@@ -485,22 +670,26 @@ final class BridgeAppModel: ObservableObject {
         server.controlTargetsProvider = { [controlCatalog] in controlCatalog.snapshot }
         server.onControlCommand = { [weak self] command, completion in
             Task { @MainActor in
-                guard let self else { completion(.init(id: command.id, accepted: false, detail: "Mac 已停止")); return }
+                guard let self, !self.isPaused, !self.isPreview else { completion(.init(id: command.id, accepted: false, detail: "Mac 已停止")); return }
+                let receipt: WristControlReceipt
                 if command.targetID.hasPrefix("tv-") {
-                    completion(await self.television.perform(command))
-                } else { completion(self.macControlEngine.perform(command)) }
+                    receipt = await self.television.perform(command)
+                } else { receipt = self.macControlEngine.perform(command) }
+                completion(receipt)
+                if !self.isPaused && (command.action != .pointer || !receipt.accepted ||
+                      Date().timeIntervalSince(self.inputReceipt?.date ?? .distantPast) > 0.4) {
+                    self.inputReceipt = .init(command.action.displayTitle, accepted: receipt.accepted)
+                }
             }
         }
         actionEngine.updateApplicationProfiles(applicationProfiles)
         gestureDispatcher.onBinding = { [weak self] binding in
-            guard let self else { return false }
-            let succeeded = actionEngine.perform(binding)
-            if !succeeded {
-                operationError = "当前无法执行 \(binding.action.rawValue)。"
-            } else {
-                operationError = nil
-            }
-            return succeeded
+            guard let self, !isPaused, !isPreview else { return false }
+            return actionEngine.perform(binding)
+        }
+        gestureDispatcher.onResult = { [weak self] button, trigger, accepted in
+            guard let self, !self.isPaused else { return }
+            self.inputReceipt = .init("\(button.label) · \(trigger.label)", accepted: accepted)
         }
 
         internetRelay?.onStatus = { [weak self] status in
@@ -513,23 +702,41 @@ final class BridgeAppModel: ObservableObject {
                 return WristInternetRelayResult(
                     operationID: operation.operationID,
                     accepted: false,
-                    detail: "腕上遥控桥已停止"
+                    detail: "智表已停止"
                 )
             }
             return await self.handleInternetOperation(operation)
         }
 
         server.onStatus = { [weak self] status in
-            self?.serverStatus = status
+            guard let self, !isPaused else { return }
+            serverStatus = status
         }
         server.onTailnetStatus = { [weak self] status in
-            self?.tailnetStatus = status
+            guard let self, !isPaused else { return }
+            tailnetStatus = status
         }
         server.onDirectBridgeConfiguration = { [weak self] configuration in
-            DispatchQueue.main.async { self?.directBridgeConfiguration = configuration }
+            guard let self, !isPaused else { return }
+            directBridgeConfiguration = configuration
+        }
+        server.onPhonePairingLink = { [weak self] link in
+            guard let self, !isPaused else { return }
+            phonePairingLink = link
         }
         server.onClientSnapshots = { [weak self] clients in
-            DispatchQueue.main.async { self?.connectedClients = clients }
+            guard let self, !isPaused else { return }
+            if !clients.isEmpty { hasPairing = true }
+            let phones = clients.filter { $0.transport == "TCP" }
+            if !phones.isEmpty {
+                // A different phone or a newly established session starts fresh.
+                lastRelayedWatchReturn = phones.compactMap(\.watchReturnAt).max()
+            }
+            connectedClients = clients
+        }
+        server.onReadingTargets = { [weak self] targets in
+            guard let self, !isPaused else { return }
+            reading.update(targets)
         }
         server.isIdentityTrusted = { [weak preferences] fingerprint in
             preferences?.trusts(fingerprint) ?? false
@@ -539,7 +746,7 @@ final class BridgeAppModel: ObservableObject {
         }
         server.onApprovalRequested = { [weak self] name, code, fingerprint, completion in
             DispatchQueue.main.async {
-                guard let self, self.pairingRequest == nil else {
+                guard let self, !self.isPaused, self.pairingRequest == nil else {
                     completion(false)
                     return
                 }
@@ -549,6 +756,7 @@ final class BridgeAppModel: ObservableObject {
                     fingerprint: fingerprint,
                     completion: completion
                 )
+                if !self.isPreview { NSApp.requestUserAttention(.informationalRequest) }
             }
         }
         server.onApprovalCancelled = { [weak self] in
@@ -556,12 +764,14 @@ final class BridgeAppModel: ObservableObject {
         }
         server.onWatchProfileUpdate = { [weak self] profile, completion in
             DispatchQueue.main.async {
-                completion(self?.installWatchProfile(profile) ?? .rejected)
+                guard let self, !self.isPaused else { completion(.rejected); return }
+                completion(self.installWatchProfile(profile))
             }
         }
         server.onWatchButtonEvent = { [weak self] button, phase, completion in
             DispatchQueue.main.async {
-                completion(self?.gestureDispatcher.handle(phase, button: button) ?? false)
+                guard let self, !self.isPaused else { completion(false); return }
+                completion(self.gestureDispatcher.handle(phase, button: button))
             }
         }
         server.onWatchButtonCancel = { [weak self] button in
@@ -570,7 +780,7 @@ final class BridgeAppModel: ObservableObject {
         server.onWatchButtonTrigger = { [weak self] button, trigger, revision, issuedAt, completion in
             DispatchQueue.main.async {
                 let now = Int64(Date().timeIntervalSince1970 * 1_000)
-                guard let self, self.gestureDispatcher.profile?.revision == revision,
+                guard let self, !self.isPaused, self.gestureDispatcher.profile?.revision == revision,
                       issuedAt > 0, issuedAt <= now,
                       now - issuedAt <= WristDirectBridgeProtocol.buttonCommitLifetimeMilliseconds
                 else {
@@ -581,7 +791,10 @@ final class BridgeAppModel: ObservableObject {
             }
         }
         server.onProfileReset = { [weak self] in
-            DispatchQueue.main.async { self?.restorePersistedWatchProfile() }
+            DispatchQueue.main.async {
+                guard let self, !self.isPaused else { return }
+                self.restorePersistedWatchProfile()
+            }
         }
         server.onVoiceStart = {
             [weak self] sessionID, intent, codexTaskIdentity, codexConversationTarget, completion in
@@ -591,7 +804,7 @@ final class BridgeAppModel: ObservableObject {
                 guard let self,
                       let sessionID,
                       UUID(uuidString: sessionID)?.uuidString == sessionID,
-                      self.activeVoiceContext == nil,
+                      !self.isPaused, self.activeVoiceContext == nil,
                       let ticket = self.voiceStartReservation.reserve(sessionID: sessionID)
                 else {
                     completion(false)
@@ -634,6 +847,7 @@ final class BridgeAppModel: ObservableObject {
                         completion(false)
                         return
                     }
+                    self.recordings.stop()
                     self.activeVoiceContext = ActiveVoiceContext(
                         sessionID: sessionID,
                         intent: intent,
@@ -758,14 +972,15 @@ final class BridgeAppModel: ObservableObject {
         }
         speechTranscriber.onFinalText = { [weak self] text in
             guard let self else { return }
+            guard let context = activeVoiceContext, !isPaused else { return }
             lastTranscription = text
-            guard let context = activeVoiceContext else { return }
             guard context.intent == .foregroundDictation else {
                 finishVoiceWithFailure("语音识别路径不匹配，已拒绝。")
                 return
             }
             let delivered = BridgeTextInjector.insert(text)
             let detail = delivered ? nil : "识别完成，但辅助功能权限不足，无法输入文字。"
+            audioModeStatus = detail ?? "听写已输入前台文本框"
             if let detail { operationError = detail }
             let outcome = WatchVoiceOutcome(
                 sessionID: context.sessionID,
@@ -836,7 +1051,7 @@ final class BridgeAppModel: ObservableObject {
         server.onCodexConversationCatalogRequest = { [weak self] _, completion in
             Task { @MainActor in
                 guard let self else {
-                    completion(nil, "腕上遥控桥已停止")
+                    completion(nil, "智表已停止")
                     return
                 }
                 self.refreshCodexConversationCatalog(completion: completion)
@@ -846,7 +1061,7 @@ final class BridgeAppModel: ObservableObject {
         server.onCodexConversationTargetSelect = { [weak self] requestID, target, completion in
             Task { @MainActor in
                 guard let self else {
-                    completion(false, nil, "腕上遥控桥已停止")
+                    completion(false, nil, "智表已停止")
                     return
                 }
                 do {
@@ -876,7 +1091,7 @@ final class BridgeAppModel: ObservableObject {
             [weak self] submissionID, draftID, target, transcript, completion in
             Task { @MainActor in
                 guard let self else {
-                    completion(false, nil, "腕上遥控桥已停止")
+                    completion(false, nil, "智表已停止")
                     return
                 }
                 do {
@@ -1231,7 +1446,7 @@ final class BridgeAppModel: ObservableObject {
                 return internetResult(
                     operation,
                     accepted: false,
-                    detail: "独立映射无效、版本过期、内容冲突或引用了不存在的 App"
+                    detail: "按键设置无效、版本已变更或引用了已移除的 App"
                 )
             }
             switch installWatchProfile(profile) {
@@ -1245,13 +1460,13 @@ final class BridgeAppModel: ObservableObject {
                 return internetResult(
                     operation,
                     accepted: false,
-                    detail: "独立映射无效、版本过期、内容冲突或引用了不存在的 App"
+                    detail: "按键设置无效、版本已变更或引用了已移除的 App"
                 )
             case let .retryable(reason):
                 return internetResult(
                     operation,
                     accepted: false,
-                    detail: "语音进行中，独立映射保持不变；结束语音后将自动重试",
+                    detail: "语音进行中，当前按键保持不变。结束语音后将自动同步",
                     status: currentInternetStatus,
                     profileUpdateRetryReason: reason
                 )
@@ -1268,7 +1483,7 @@ final class BridgeAppModel: ObservableObject {
                 return internetResult(
                     operation,
                     accepted: false,
-                    detail: "公网按键已过期，或独立映射版本已变化"
+                    detail: "公网按键已过期，或按键设置已更改"
                 )
             }
             let accepted = gestureDispatcher.trigger(trigger, button: button)
@@ -1463,8 +1678,8 @@ final class BridgeAppModel: ObservableObject {
     private var currentInternetStatus: WristInternetRelayStatus {
         let profile = gestureDispatcher.profile
         let titles = Dictionary(uniqueKeysWithValues: WatchRemoteCommand.allCases.map { command in
-            let binding = profile?.bindings[command.wireButtonID]?[WristRemoteTrigger.singleClick.rawValue]
-            return (command.rawValue, internetButtonTitle(binding))
+            let title = profile?.buttonTitle(for: command.wireButtonID) { bindingTitle($0) }
+            return (command.rawValue, title ?? "未设置")
         })
         let triggers: [String: [WristInternetRelayButtonTrigger]] = Dictionary(
             uniqueKeysWithValues: WatchRemoteCommand.allCases.map { command in
@@ -1489,7 +1704,7 @@ final class BridgeAppModel: ObservableObject {
         )
     }
 
-    private func internetButtonTitle(_ binding: WatchActionBindingWire?) -> String {
+    private func bindingTitle(_ binding: WatchActionBindingWire?) -> String {
         guard let binding else { return "未设置" }
         if binding.action == .customShortcut {
             return binding.shortcut?.keyLabel ?? "自定义快捷键"
@@ -1619,15 +1834,35 @@ final class BridgeAppModel: ObservableObject {
                     kind: drained && toggled ? .delivered : .failed, text: nil, detail: detail, localeIdentifier: self.speechLocaleIdentifier))
                 self.activeVoiceContext = nil; self.speechState = .idle
             }
-        case .recording, .wirelessMicrophone:
-            do {
-                if context.intent == .recording, let id = UUID(uuidString: context.sessionID) {
-                    lastSavedRecording = try recordingLibrary.finish(id: id)
-                    audioModeStatus = "录音已保存到 Mac"
-                } else {
-                    liveAudioOutput.stop()
-                    audioModeStatus = "无线麦已停止"
+        case .wirelessMicrophone:
+            guard speechState != .finalizing else { return }
+            speechState = .finalizing
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let drained = await self.liveAudioOutput.drain()
+                guard self.activeVoiceContext?.sessionID == context.sessionID,
+                      self.activeVoiceContext?.intent == .wirelessMicrophone else { return }
+                guard drained else {
+                    self.finishVoiceWithFailure("未能确认音频完整输出，无线麦已停止")
+                    return
                 }
+                self.liveAudioOutput.stop()
+                self.audioModeStatus = "无线麦已停止"
+                self.server.sendVoiceOutcome(.init(sessionID: context.sessionID, intent: context.intent,
+                    threadID: nil, kind: .delivered, text: nil, detail: self.audioModeStatus,
+                    localeIdentifier: self.speechLocaleIdentifier))
+                self.activeVoiceContext = nil
+                self.speechState = .idle
+            }
+        case .recording:
+            guard let id = UUID(uuidString: context.sessionID) else {
+                finishVoiceWithFailure("录音会话无效，未保存")
+                return
+            }
+            do {
+                lastSavedRecording = try recordingLibrary.finish(id: id)
+                recordings.refresh()
+                audioModeStatus = "录音已保存到 Mac"
                 let outcome = WatchVoiceOutcome(sessionID: context.sessionID, intent: context.intent,
                     threadID: nil, kind: .delivered, text: nil, detail: audioModeStatus, localeIdentifier: speechLocaleIdentifier)
                 server.sendVoiceOutcome(outcome)
@@ -1664,7 +1899,7 @@ final class BridgeAppModel: ObservableObject {
         case .recording, .wirelessMicrophone:
             if let id = UUID(uuidString: context.sessionID) { recordingLibrary.cancel(id: id) }
             liveAudioOutput.stop()
-            audioModeStatus = "录音已中断；未完成录音不保存"
+            audioModeStatus = context.intent == .wirelessMicrophone ? "无线麦已中断" : "录音已中断，未完成的录音不会保存"
         case .foregroundDictation:
             speechTranscriber.cancel()
         case .codexTask, .codexConversation:
@@ -1835,7 +2070,7 @@ final class BridgeAppModel: ObservableObject {
         case .recording, .wirelessMicrophone:
             if let id = UUID(uuidString: context.sessionID) { recordingLibrary.cancel(id: id) }
             liveAudioOutput.stop()
-            audioModeStatus = "录音已中断；未完成录音不保存"
+            audioModeStatus = context.intent == .wirelessMicrophone ? "无线麦已中断" : "录音已中断，未完成的录音不会保存"
         case .foregroundDictation:
             speechTranscriber.cancel()
         case .codexTask, .codexConversation:
@@ -1862,12 +2097,17 @@ final class BridgeAppModel: ObservableObject {
         activeVoiceContext = nil
     }
 
-    private func persistApplicationsAndInvalidateProfiles() {
+    private func persistApplications() {
         applicationProfiles = BridgePreferences.normalizedProfiles(applicationProfiles)
         preferences.applicationProfiles = applicationProfiles
         actionEngine.updateApplicationProfiles(applicationProfiles)
         publishApplicationTitles()
-        server.invalidateProfiles(detail: "独立 App 清单已变化，请重新同步映射。")
+        // A new app or a renamed entry must not interrupt other controls or a
+        // recording. Only an action whose target disappeared requires a reset.
+        guard let current = gestureDispatcher.profile, !actionEngine.canInstall(current) else { return }
+        gestureDispatcher.reset()
+        activeProfile = nil
+        server.invalidateProfiles(detail: "有按键绑定的 App 已移除，请在「按键与手感」里重新选择。")
     }
 
     private func publishApplicationTitles() {
@@ -1878,6 +2118,8 @@ final class BridgeAppModel: ObservableObject {
     }
 
     private func restorePersistedWatchProfile() {
+        guard !isPaused else { return }
+        defer { activeProfile = gestureDispatcher.profile }
         guard let profile = preferences.watchActionProfile,
               actionEngine.canInstall(profile),
               gestureDispatcher.install(profile)
@@ -1893,6 +2135,8 @@ final class BridgeAppModel: ObservableObject {
     private func installWatchProfile(
         _ candidate: WatchActionProfileWire
     ) -> WatchProfileRuntimeInstallResult {
+        guard !isPaused else { return .rejected }
+        defer { activeProfile = gestureDispatcher.profile }
         if let retryReason = WatchProfileRuntimeUpdatePolicy.retryReason(
             hasActiveVoiceSession: activeVoiceContext != nil || voiceStartReservation.pending != nil
         ) {

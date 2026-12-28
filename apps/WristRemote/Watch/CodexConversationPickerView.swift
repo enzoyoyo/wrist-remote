@@ -38,7 +38,7 @@ struct CodexConversationPickerView: View {
 
                 Section("新建会话") {
                     if !newConversationEntries.contains(where: { $0.target.isStandaloneNewConversation }) {
-                        Text("空白任务暂不可用，请更新或检查 Mac 桥接")
+                        Text("暂时无法新建任务，请检查 Mac 上的「智表」")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } else {
@@ -137,7 +137,10 @@ struct CodexConversationPickerView: View {
                     dismiss()
                 } label: {
                     Image(systemName: "xmark")
+                        .symbolRenderingMode(.monochrome)
+                        .foregroundStyle(.white)
                 }
+                .tint(.wristRemoteSurface)
                 .accessibilityLabel("关闭会话选择")
                 .accessibilityHint("返回首屏并停止等待选择结果；已交给 Mac 的新建请求可能已完成")
                 .accessibilityIdentifier("codex-conversation-picker-close")
@@ -150,10 +153,14 @@ struct CodexConversationPickerView: View {
                     if controller.isCodexConversationCatalogLoading {
                         ProgressView()
                             .controlSize(.small)
+                            .tint(.white)
                     } else {
                         Image(systemName: "arrow.clockwise")
+                            .symbolRenderingMode(.monochrome)
+                            .foregroundStyle(.white)
                     }
                 }
+                .tint(.wristRemoteSurface)
                 .disabled(controller.isCodexConversationCatalogLoading)
                 .accessibilityLabel("刷新会话")
                 .accessibilityHint("从 Mac 重新同步可用会话")

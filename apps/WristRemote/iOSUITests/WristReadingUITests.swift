@@ -31,9 +31,21 @@ final class WristReadingUITests: XCTestCase {
         app.buttons["reading-play"].tap()
         XCTAssertTrue(app.buttons["reading-play"].label.contains("暂停"))
         app.buttons["reading-play"].tap()
-        app.switches["镜像提词"].firstMatch.tap()
+        let text = app.descendants(matching: .any).matching(identifier: "reading-paragraph").firstMatch
+        let toggle = app.buttons["reading-mirror"]
+        XCTAssertTrue(toggle.isHittable)
+        XCTAssertEqual(toggle.value as? String, "已关闭")
+        let normal = text.screenshot().pngRepresentation
+        toggle.tap()
+        XCTAssertTrue(toggle.wait(for: \.isSelected, toEqual: true, timeout: 4))
+        XCTAssertEqual(toggle.value as? String, "已开启")
+        XCTAssertNotEqual(text.screenshot().pngRepresentation, normal, "镜像应改变提词正文画面")
         let mirror = XCTAttachment(screenshot: app.screenshot())
         mirror.name = "ipad-mirrored-reading"; mirror.lifetime = .keepAlways; add(mirror)
+        toggle.tap()
+        XCTAssertTrue(toggle.wait(for: \.isSelected, toEqual: false, timeout: 4))
+        XCTAssertEqual(toggle.value as? String, "已关闭")
+        XCTAssertEqual(text.screenshot().pngRepresentation, normal, "取消镜像应还原正文")
         app.buttons["结束会话"].tap()
         XCTAssertTrue(app.buttons["reading-start"].waitForExistence(timeout: 4))
     }

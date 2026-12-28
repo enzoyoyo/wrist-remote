@@ -1,4 +1,5 @@
 import SwiftUI
+import WatchConnectivity
 
 @main
 @MainActor
@@ -9,6 +10,8 @@ struct WristRemoteIOSApp: App {
     private static var isUIPreview: Bool {
         #if DEBUG
         ProcessInfo.processInfo.arguments.contains("--wristremote-ui-preview")
+            || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
             || isRemoteUIPreview || isReadingUIPreview
         #else
         false
@@ -38,13 +41,40 @@ struct WristRemoteIOSApp: App {
 
     init() {
         let connection = WristBridgeConnection(networkingEnabled: !Self.isUIPreview)
-        let layoutSettings = WatchLayoutSettings()
-        let actionProfileStore = WatchActionProfileStore()
+        let defaults: UserDefaults
+        if Self.isUIPreview {
+            let domain = "dev.wristremote.ios.preview"
+            defaults = UserDefaults(suiteName: domain)!
+            defaults.removePersistentDomain(forName: domain)
+        } else { defaults = .standard }
+        let layoutSettings = WatchLayoutSettings(defaults: defaults)
+        let actionProfileStore = WatchActionProfileStore(defaults: defaults)
+        #if DEBUG
+        if Self.isRemoteUIPreview, ProcessInfo.processInfo.arguments.contains("--simulated-receipts") {
+            for button in WatchRemoteCommand.allCases {
+                actionProfileStore.setAction(.commandReturn, for: button, trigger: .doubleClick)
+                actionProfileStore.setAction(.playPause, for: button, trigger: .longPress)
+            }
+            connection.installRemoteFixture(revision: actionProfileStore.revision)
+        } else if Self.isUIPreview, ProcessInfo.processInfo.arguments.contains("--mapping-fixture") {
+            connection.installRemoteFixture(revision: actionProfileStore.revision, applications: [
+                "AAAA0000-1111-2222-3333-444444444444": "Alpha Notes",
+                "BBBB0000-1111-2222-3333-444444444444": "Beta Slides"
+            ], rejectNextProfile: ProcessInfo.processInfo.arguments.contains("--reject-profile-once"))
+        }
+        #endif
         let relay = WatchRelayController(
             connection: connection,
             layoutSettings: layoutSettings,
-            actionProfileStore: actionProfileStore
+            actionProfileStore: actionProfileStore,
+            session: Self.isUIPreview || !WCSession.isSupported() ? nil : .default
         )
+        #if DEBUG && targetEnvironment(simulator)
+        if Self.isUIPreview, ProcessInfo.processInfo.arguments.contains("--watch-return-fixture") {
+            connection.installRemoteFixture(revision: actionProfileStore.revision, lastWatchReturn: Date())
+            relay.installWatchFixture(reachable: !ProcessInfo.processInfo.arguments.contains("--sleeping-watch"))
+        }
+        #endif
 
         _connection = StateObject(wrappedValue: connection)
         _layoutSettings = StateObject(wrappedValue: layoutSettings)
@@ -79,8 +109,9 @@ struct WristRemoteIOSApp: App {
             }
             .onOpenURL { url in
                 guard !Self.isUIPreview else { return }
+                let canNavigate = connection.canChangePairing
                 connection.importPairingLink(url)
-                navigationResetID = UUID()
+                if canNavigate { navigationResetID = UUID() }
             }
         }
     }

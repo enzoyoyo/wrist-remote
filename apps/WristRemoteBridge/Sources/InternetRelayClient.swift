@@ -252,7 +252,7 @@ final class InternetRelayClient: ObservableObject {
                 result = WristInternetRelayResult(
                     operationID: operation.operationID,
                     accepted: false,
-                    detail: "腕上遥控桥尚未就绪"
+                    detail: "智表尚未就绪"
                 )
             }
             remember(result)

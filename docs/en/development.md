@@ -28,8 +28,9 @@ make setup       # tools, Local.xcconfig, XcodeGen, and npm ci
 make doctor      # read-only environment checks
 make test        # Swift package, bridge XCTest, relay check
 make relay-audit # high-severity audit of locked relay dependencies
-make test-simulators # iOS XCTest and offline watchOS UI smoke tests
-make build       # unsigned builds for all Apple targets
+make test-simulators # iOS units and isolated phone, tablet and watch UI tests
+make test-mac-ui # isolated preview in a local Accessibility-authorized terminal
+make build       # simulator and unsigned device builds, including embedded Watch checks
 make install-mac # stable local signing when uniquely available, then controlled install
 make security    # path, credential, and Git-history scan
 make verify      # complete release gate, including audit and Simulator tests

@@ -160,6 +160,38 @@ struct WatchActionProfileWire: Codable, Equatable, Sendable {
         self.bindings = bindings
     }
 
+    /// Merge case variants only when they describe the same app.
+    static func applicationTitles(_ raw: [String: String]) -> [String: String] {
+        var valid: [String: String] = [:]
+        var ambiguous = Set<String>()
+        for (key, value) in raw {
+            guard let id = UUID(uuidString: key)?.uuidString, !ambiguous.contains(id) else { continue }
+            let title = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty, title.count <= 80,
+                  title.rangeOfCharacter(from: .controlCharacters) == nil else { continue }
+            if let previous = valid[id], previous != title {
+                valid.removeValue(forKey: id)
+                ambiguous.insert(id)
+            } else {
+                valid[id] = title
+            }
+        }
+        return valid
+    }
+
+    /// Keep labels consistent on direct, companion and relay routes.
+    func buttonTitle(for buttonID: String, format: (WatchActionBindingWire) -> String) -> String {
+        for trigger in Self.triggerIDs {
+            guard let binding = bindings[buttonID]?[trigger], binding.action != .disabled else { continue }
+            switch trigger {
+            case "doubleClick": return "双击 · " + format(binding)
+            case "longPress": return "长按 · " + format(binding)
+            default: return format(binding)
+            }
+        }
+        return "未设置"
+    }
+
     func validatedAndNormalized() throws -> WatchActionProfileWire {
         guard formatVersion == Self.currentFormatVersion else {
             throw WatchActionProfileValidationError.unsupportedFormatVersion(formatVersion)

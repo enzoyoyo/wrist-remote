@@ -1,5 +1,7 @@
 # 快速开始
 
+下载版请先看[安装与验签](../../INSTALL.md)。下文适用于从仓库构建和维护个人签名。
+
 [English](../en/getting-started.md)
 
 本指南先建立局域网链路，再按需启用 Tailscale。仓库当前的个人构建是仅私有网络版，不开放公网路径。这样可以先验证 Apple 签名、系统权限、配对和按键映射，再引入私有网络配置。
@@ -55,9 +57,9 @@ WRISTREMOTE_CODEX_EXECUTABLE_PATH =
 make install-mac
 ```
 
-默认安装位置是当前用户的 `Applications` 目录。若已有同名 App，脚本会先移动为带时间戳的备份。若本机恰好存在一个有效 `Apple Development` 身份，脚本会自动使用它，使重复安装保持稳定签名；完全不存在时才回退 ad-hoc；存在多个时拒绝猜测，此时需通过单次环境变量 `WRIST_CODESIGN_IDENTITY` 精确指定一个有效身份。脚本不会打印或持久化身份细节。该安装方式适合本机开发，不等同于 Developer ID 公证发行包。
+默认安装位置是当前用户的 `Applications` 目录。升级前先退出已有的桥接程序。脚本将旧版保存为带时间戳的 ZIP，解压并验证签名，在目标盘内原子替换，再验证新版。只升级不启动时用 `scripts/build-macos.sh --install --no-launch`。需要回退时，退出程序，先把新版移到其他位置，再将该 ZIP 解压到原目录。此操作仅还原程序，配对与按键配置另行保留。若本机恰好存在一个有效 `Apple Development` 身份，脚本会自动使用它，使重复安装保持稳定签名；完全不存在时才回退 ad-hoc；存在多个时拒绝猜测，此时需通过单次环境变量 `WRIST_CODESIGN_IDENTITY` 精确指定一个有效身份。脚本不会打印或持久化身份细节。该安装方式适合本机开发，不等同于 Developer ID 公证发行包。
 
-如需在其他位置受控就地升级，可执行 `scripts/build-macos.sh --install --target-app /absolute/path/WristRemoteBridge.app`。目标必须是非符号链接的绝对 `.app` 路径，且 Bundle ID 必须与已验证构建一致。若目标历史 Bridge 使用经确认的不同 Bundle ID，请先在已忽略的 `Config/Local.xcconfig` 设置 `WRISTREMOTE_BRIDGE_BUNDLE_IDENTIFIER` 再构建。只要任何 `WristRemoteBridge` 进程仍在运行，或无法解析到精确 App 路径，安装就会拒绝继续；脚本不会自动结束 App。请正常退出所有 Bridge 后重试。详见[配置参考](configuration.md#mac-bridge-受控升级)。
+如需在其他位置受控就地升级，可执行 `scripts/build-macos.sh --install --target-app /absolute/path/智表.app`。目标必须是非符号链接的绝对 `.app` 路径，且 Bundle ID 必须与已验证构建一致。若目标历史 Bridge 使用经确认的不同 Bundle ID，请先在已忽略的 `Config/Local.xcconfig` 设置 `WRISTREMOTE_BRIDGE_BUNDLE_IDENTIFIER` 再构建。只要任何 `WristRemoteBridge` 进程仍在运行，或无法解析到精确 App 路径，安装就会拒绝继续；脚本不会自动结束 App。请正常退出所有 Bridge 后重试。详见[配置参考](configuration.md#mac-bridge-受控升级)。
 
 首次打开后，按功能授予：
 

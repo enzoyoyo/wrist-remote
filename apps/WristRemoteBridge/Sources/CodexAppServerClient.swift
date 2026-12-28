@@ -846,7 +846,7 @@ private final class CodexAppServerSession {
         let response = try request(method: "initialize", params: [
             "clientInfo": [
                 "name": "wrist-remote-bridge",
-                "title": "Wrist Remote Bridge",
+                "title": "智表",
                 "version": "1",
             ],
             "capabilities": [

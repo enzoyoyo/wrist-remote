@@ -85,7 +85,7 @@ struct WristDirectBridgeConfiguration: Codable, Equatable {
         if host.hasPrefix("["), host.hasSuffix("]") {
             host = String(host.dropFirst().dropLast())
         }
-        guard !host.contains("%"), !host.contains(" ") else { return false }
+        guard !host.utf8.contains(0), !host.contains("%"), !host.contains(" ") else { return false }
         var ipv4 = in_addr()
         if inet_pton(AF_INET, host, &ipv4) == 1 {
             let bytes = withUnsafeBytes(of: ipv4.s_addr) { Array($0) }

@@ -786,6 +786,36 @@ final class WatchRemoteProtocolTests: XCTestCase {
         XCTAssertEqual(cursor.nextDelay(), 1)
     }
 
+    func testColdWatchRequestIncludesPhoneProbeAndFullDiscoveryWindow() {
+        let cold = WatchConnectivityRecoveryPolicy.statusReplyTimeout(keepingLiveRoute: false)
+        let phoneWork = Duration.milliseconds(
+            WatchConnectivityRecoveryPolicy.phoneProbeMilliseconds
+                + WatchConnectivityRecoveryPolicy.phoneRecoveryMilliseconds
+        )
+        XCTAssertGreaterThanOrEqual(cold, phoneWork + .seconds(2))
+        XCTAssertLessThanOrEqual(cold, .seconds(14))
+        XCTAssertEqual(WatchConnectivityRecoveryPolicy.statusReplyTimeout(keepingLiveRoute: true), .seconds(6))
+    }
+
+    func testSlowColdStartAcceptsTheCurrentReplyButNotASupersededReply() throws {
+        let cold = WatchConnectivityRecoveryPolicy.statusReplyTimeout(keepingLiveRoute: false)
+        let slowReply = Duration.milliseconds(9_800)
+        XCTAssertLessThan(slowReply, cold)
+        var handshake = WatchRemoteStatusHandshake()
+        let old = handshake.begin()
+        handshake.invalidate()
+        let current = handshake.begin()
+        let status = WatchRemoteStatus(isMacConnected: true, macName: "Mac", voiceOwner: .none,
+                                       detail: nil, buttonTitles: [:], isActionProfileReady: true,
+                                       profileRevision: 3)
+        XCTAssertNil(handshake.acceptReply(WatchRemoteProtocol.statusReplyMessage(status, requestID: old)))
+        XCTAssertFalse(handshake.hasFreshStatus)
+        let message = WatchRemoteProtocol.statusReplyMessage(status, requestID: current)
+        XCTAssertEqual(try XCTUnwrap(handshake.acceptReply(message)), status)
+        XCTAssertTrue(handshake.hasFreshStatus)
+        XCTAssertNil(handshake.acceptReply(message))
+    }
+
     func testBridgeLivenessProbeRequiresCanonicalUUID() {
         let valid = UUID().uuidString
         XCTAssertTrue(WristBridgeWireMessage.isValidProbeID(valid))

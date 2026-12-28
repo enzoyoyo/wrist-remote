@@ -143,6 +143,12 @@ final class WristBridgeConnection: ObservableObject {
             case stale
         }
 
+        enum Timeout: Equatable {
+            case ignored
+            case send(Int, isRetry: Bool)
+            case exhausted
+        }
+
         private(set) var desiredRevision: Int?
         private(set) var pendingRevision: Int?
         private(set) var acceptedRevision: Int?
@@ -194,6 +200,15 @@ final class WristBridgeConnection: ObservableObject {
             pendingRevision = nil
             acceptedRevision = nil
             return true
+        }
+
+        /// A lost acknowledgment for an earlier edit must not swallow a later one.
+        mutating func handleTimeout(revision: Int, retryAvailable: Bool) -> Timeout {
+            guard timeout(revision: revision), let latest = desiredRevision else { return .ignored }
+            let isRetry = revision == latest
+            guard !isRetry || retryAvailable else { return .exhausted }
+            guard let next = request(latest) else { return .ignored }
+            return .send(next, isRetry: isRetry)
         }
 
         mutating func reset() {
@@ -329,7 +344,8 @@ final class WristBridgeConnection: ObservableObject {
     nonisolated static let privateNetworkFallbackSeconds: TimeInterval = 0.9
     nonisolated static let lanConnectionWatchdogSeconds: TimeInterval = 2.5
     nonisolated static let tailnetConnectionWatchdogSeconds: TimeInterval = 6
-    nonisolated static let livenessProbeTimeoutSeconds: TimeInterval = 1
+    nonisolated static let livenessProbeTimeoutSeconds =
+        TimeInterval(WatchConnectivityRecoveryPolicy.phoneProbeMilliseconds) / 1_000
     nonisolated static let audioDeliveryTimeoutSeconds: TimeInterval = 3
     nonisolated static let codexConversationRequestTimeoutSeconds: TimeInterval = 13
     nonisolated static let codexConversationTargetSelectionTimeoutSeconds: TimeInterval = 30
@@ -405,6 +421,12 @@ final class WristBridgeConnection: ObservableObject {
 
     init(networkingEnabled: Bool = true) {
         self.networkingEnabled = networkingEnabled
+        // Isolated UI previews and XCTest must not read or clear a real pairing.
+        guard networkingEnabled else {
+            privateNetworkConfiguration = .disabled
+            state = .unavailable("界面预览，已禁用联网")
+            return
+        }
         privateNetworkConfiguration = WristPrivateNetworkConfigurationStore.load()
         internetRelayProvisioningCleared = WristInternetRelayClearMarker.isSet()
         switch WristBridgeTrustedServerIdentityStore.load() {
@@ -449,7 +471,6 @@ final class WristBridgeConnection: ObservableObject {
                 self?.protectedDataDidBecomeAvailable()
             }
         }
-        if !networkingEnabled { state = .unavailable("界面预览：已禁用联网") }
     }
 
     deinit {
@@ -457,6 +478,35 @@ final class WristBridgeConnection: ObservableObject {
             NotificationCenter.default.removeObserver(protectedDataObserver)
         }
     }
+
+    var canRestartDiscovery: Bool {
+        networkingEnabled && !isConnected && state != .awaitingApproval &&
+            voiceOwner == nil && pendingVoice == nil && onReadingControl == nil
+    }
+
+    var canChangePairing: Bool {
+        voiceOwner == nil && pendingVoice == nil && onReadingControl == nil && state != .awaitingApproval
+    }
+
+    #if DEBUG
+    private var simulatedPhonePresses = 0
+    private var rejectNextSimulatedProfile = false
+    func installRemoteFixture(revision: Int, applications: [String: String] = [:],
+                              rejectNextProfile: Bool = false, lastWatchReturn: Date? = nil) {
+        guard !networkingEnabled else { return }
+        lastWatchReturnAt = lastWatchReturn
+        rejectNextSimulatedProfile = rejectNextProfile
+        profileQueue.reset()
+        _ = profileQueue.request(revision)
+        _ = profileQueue.complete(type: "watchProfileReady", revision: revision)
+        watchApplicationTitles = WatchActionProfileWire.applicationTitles(applications)
+        state = .connected
+        macName = "模拟 Mac"
+        supportsWatchActionProfiles = true
+        acceptedWatchProfileRevision = revision
+        supportsPhoneButtonTriggers = true
+    }
+    #endif
 
     var isConnected: Bool {
         switch state {
@@ -515,7 +565,8 @@ final class WristBridgeConnection: ObservableObject {
 
     @discardableResult
     func forgetTrustedMacIdentity() -> Bool {
-        guard WristBridgeTrustedServerIdentityStore.delete() else { return false }
+        guard networkingEnabled, canChangePairing,
+              WristBridgeTrustedServerIdentityStore.delete() else { return false }
         WristPairingLink.clear()
         pairingTarget = nil
         pairingRoutePolicy.resetForImportedLink()
@@ -537,7 +588,8 @@ final class WristBridgeConnection: ObservableObject {
 
     @discardableResult
     func resetInstallationIdentity() -> Bool {
-        guard let replacement = WristBridgeInstallationIdentity.reset() else { return false }
+        guard networkingEnabled, canChangePairing,
+              let replacement = WristBridgeInstallationIdentity.reset() else { return false }
         identityPrivateKey = replacement
         if isSceneActive {
             restartDiscovery(reason: "iphone_installation_identity_reset")
@@ -554,6 +606,14 @@ final class WristBridgeConnection: ObservableObject {
     func importPairingLink(_ url: URL) -> Bool {
         do {
             let target = try WristPairingLink.parse(url)
+            guard canChangePairing else {
+                pairingLinkError = "请先完成正在进行的配对、语音或阅读会话。"
+                return false
+            }
+            guard networkingEnabled else {
+                pairingLinkError = "演示环境不连接真实设备。"
+                return false
+            }
             if let trustedServerIdentityFingerprint,
                !target.matchesIdentity(trustedServerIdentityFingerprint) {
                 throw WristPairingLinkError.identityMismatch
@@ -572,13 +632,17 @@ final class WristBridgeConnection: ObservableObject {
     var isPrivateNetworkEnabled: Bool { privateNetworkConfiguration.isEnabled }
 
     var directRouteStatusText: String {
+        #if DEBUG
+        if isConnected && !networkingEnabled { return "模拟连接" }
+        #endif
         if let activeDirectRoute, isConnected {
             return "已通过\(activeDirectRoute.displayTitle)连接"
         }
+        if isConnected { return "已连接 Mac" }
         if privateNetworkConfiguration.isEnabled {
             return "局域网优先，Tailscale 自动备用"
         }
-        return "未启用"
+        return "仅使用局域网"
     }
 
     var statusText: String {
@@ -642,7 +706,8 @@ final class WristBridgeConnection: ObservableObject {
             if case let .failure(error) = result { return error }
             return .invalidHost
         }
-        guard WristPrivateNetworkConfigurationStore.save(configuration) else {
+        guard networkingEnabled, canChangePairing,
+              WristPrivateNetworkConfigurationStore.save(configuration) else {
             return .storageFailed
         }
         privateNetworkConfiguration = configuration
@@ -817,6 +882,19 @@ final class WristBridgeConnection: ObservableObject {
         restartDiscovery(reason: "protected_data_available")
     }
 
+    var canRetryProfileSync: Bool {
+        isConnected && supportsWatchActionProfiles && acceptedWatchProfileRevision == nil
+            && watchActionProfileError != nil && profileQueue.pendingRevision == nil
+            && profileBusyWaitingRevision == nil && voiceOwner == nil && pendingVoice == nil
+    }
+
+    @discardableResult
+    func retryProfileSync(_ profile: WatchActionProfileWire) -> Bool {
+        guard canRetryProfileSync else { return false }
+        profileRetryCount = 0
+        return syncWatchActionProfile(profile)
+    }
+
     @discardableResult
     func syncWatchActionProfile(_ profile: WatchActionProfileWire) -> Bool {
         guard isConnected,
@@ -835,6 +913,7 @@ final class WristBridgeConnection: ObservableObject {
         }
         desiredProfile = normalized
         if let revision = profileQueue.request(normalized.revision) {
+            watchActionProfileError = nil
             sendProfile(normalized, revision: revision)
         }
         acceptedWatchProfileRevision = profileQueue.acceptedRevision
@@ -859,8 +938,44 @@ final class WristBridgeConnection: ObservableObject {
 
     private var controlCompletions: [UUID: (WristControlReceipt) -> Void] = [:]
     private var controlTimeouts: [UUID: Task<Void, Never>] = [:]
-    private(set) var controlTargets: [WristControlTarget] = []
+    @Published private(set) var lastWatchReturnAt: Date?
+    private let controlTargetProbe = WristControlTargetProbe()
     private var supportsControlCenter = false
+
+    // Independent requests avoid cancelling a Watch refresh or a wake-up probe
+    // when the phone user checks the link at the same time.
+    private let phoneLinkProbe = WristControlTargetProbe()
+
+    // A phone can switch watches without closing its Mac connection. Drop
+    // both the old receipt and any in-flight request for the previous watch.
+    private var watchSessionID = UUID()
+    func resetWatchSession() {
+        watchSessionID = UUID()
+        controlTargetProbe.cancel()
+        if lastWatchReturnAt != nil { lastWatchReturnAt = nil }
+    }
+
+    func requestControlTargets(previous: String?) async -> WristControlTargetProbe.Reply {
+        guard isConnected, supportsControlCenter, sessionKey != nil else { return .empty }
+        let generation = connectionGeneration
+        let watchID = watchSessionID
+        let reply = await controlTargetProbe.requestReply(generation: generation, watch: true,
+                                                          previous: previous) { sendSecure($0) }
+        guard isConnected, supportsControlCenter, connectionGeneration == generation,
+              watchID == watchSessionID else { return .empty }
+        if reply.watchReturnConfirmed { lastWatchReturnAt = Date() }
+        return reply
+    }
+
+    func checkPhoneLink() async -> Int? {
+        guard isConnected, supportsControlCenter, sessionKey != nil else { return nil }
+        let generation = connectionGeneration
+        let start = ContinuousClock.now
+        let targets = await phoneLinkProbe.request(generation: generation) { sendSecure($0) }
+        guard !Task.isCancelled, isConnected, generation == connectionGeneration,
+              targets.contains(where: { $0.id == "mac" && $0.kind == .mac }) else { return nil }
+        return WristLinkTiming.milliseconds(start.duration(to: .now))
+    }
 
     func sendControl(_ command: WristControlCommand) async -> WristControlReceipt {
         guard isConnected, supportsControlCenter, command.isValid(now: Self.currentEpochMilliseconds()),
@@ -883,20 +998,52 @@ final class WristBridgeConnection: ObservableObject {
         controlCompletions.removeValue(forKey: receipt.id)?(receipt)
     }
 
+    private var companionButtonHistory = WristButtonRequestHistory()
+
+    func sendCompanionButtonTrigger(_ commit: WristButtonCommit,
+                                    capabilities: WristButtonCapabilities?) async -> WristControlReceipt {
+        let now = Self.currentEpochMilliseconds()
+        guard let capabilities, commit.isValid(for: capabilities, now: now),
+              isPhoneRemoteReady(revision: commit.revision),
+              let trigger = WatchActionTrigger(rawValue: commit.trigger.rawValue),
+              companionButtonHistory.insert(commit.id, now: now) else {
+            return .init(id: commit.id, accepted: false, detail: "按键已过期、已处理或映射已变化")
+        }
+        let receipt = await sendResolvedButtonTrigger(
+            commit.command.remoteCommand, trigger: trigger, profileRevision: commit.revision,
+            requestID: commit.id, issued: commit.issuedAt, fromWatch: true
+        )
+        return .init(id: receipt.requestID, accepted: receipt.accepted, detail: receipt.detail)
+    }
+
     func sendPhoneButtonTrigger(
         _ command: WristBridgeCommand,
         trigger: WatchActionTrigger,
         profileRevision: Int
     ) async -> WristPhoneButtonReceipt {
-        let requestID = UUID()
+        await sendResolvedButtonTrigger(command, trigger: trigger, profileRevision: profileRevision,
+                                        requestID: UUID(), issued: Self.currentEpochMilliseconds(), fromWatch: false)
+    }
+
+    private func sendResolvedButtonTrigger(
+        _ command: WristBridgeCommand, trigger: WatchActionTrigger, profileRevision: Int,
+        requestID: UUID, issued: Int64, fromWatch: Bool
+    ) async -> WristPhoneButtonReceipt {
         guard isPhoneRemoteReady(revision: profileRevision) else {
             return WristPhoneButtonReceipt(
                 requestID: requestID, outcome: .rejected,
                 detail: "Mac 未连接或按键配置尚未确认，未发送操作"
             )
         }
-        let issued = Self.currentEpochMilliseconds()
-        guard phoneButtonReceiptLedger.begin(id: requestID, nowEpochMilliseconds: issued) else {
+        #if DEBUG
+        if !networkingEnabled {
+            simulatedPhonePresses += 1
+            return .init(requestID: requestID, outcome: .executed,
+                         detail: "模拟回执 \(simulatedPhonePresses)，未向 Mac 发送")
+        }
+        #endif
+        let started = Self.currentEpochMilliseconds()
+        guard phoneButtonReceiptLedger.begin(id: requestID, nowEpochMilliseconds: started) else {
             return WristPhoneButtonReceipt(
                 requestID: requestID, outcome: .rejected,
                 detail: "尚有较多操作等待回执，请稍后再试"
@@ -912,7 +1059,7 @@ final class WristBridgeConnection: ObservableObject {
                       let receipt = phoneButtonReceiptLedger.expire(
                         id: requestID,
                         nowEpochMilliseconds: max(Self.currentEpochMilliseconds(),
-                            issued + WristPhoneButtonReceiptLedger.timeoutMilliseconds)
+                            started + WristPhoneButtonReceiptLedger.timeoutMilliseconds)
                       )
                 else { return }
                 completePhoneButtonReceipt(receipt)
@@ -921,7 +1068,7 @@ final class WristBridgeConnection: ObservableObject {
             message.command = command.rawValue
             message.buttonTrigger = trigger.rawValue
             message.profileRevision = profileRevision
-            message.inputSource = "iPhone"
+            message.inputSource = fromWatch ? WristBridgeWireMessage.appleWatchInputSource : "iPhone"
             message.requestID = requestID.uuidString
             message.issuedAtEpochMilliseconds = issued
             sendSecure(message)
@@ -1736,7 +1883,7 @@ final class WristBridgeConnection: ObservableObject {
                             self.startPrivateNetworkFallback(reason: "bonjour_unavailable")
                         } else if self.candidateConnections.isEmpty {
                             self.state = .unavailable(
-                                "无法发现腕上遥控桥：\(error.localizedDescription)"
+                                "没有找到 Mac 上的「智表」。\(error.localizedDescription)"
                             )
                             self.scheduleReconnect()
                         }
@@ -1811,9 +1958,9 @@ final class WristBridgeConnection: ObservableObject {
                 if candidate === self.connection {
                     switch connectionState {
                     case let .failed(error):
-                        self.fail("连接腕上遥控桥失败：\(error.localizedDescription)")
+                        self.fail("连接智表失败：\(error.localizedDescription)")
                     case .cancelled:
-                        if self.connection != nil { self.fail("腕上遥控桥连接已断开") }
+                        if self.connection != nil { self.fail("智表连接已断开") }
                     default:
                         break
                     }
@@ -1920,7 +2067,7 @@ final class WristBridgeConnection: ObservableObject {
                           state: state,
                           hasConnection: true
                       ) {
-                fail("通过\(route.displayTitle)连接腕上遥控桥超时，请确认 Mac 桥仍在运行")
+                fail("通过\(route.displayTitle)连接 Mac 超时，请确认 Mac 上的「智表」仍在运行")
             }
         }
     }
@@ -1931,7 +2078,7 @@ final class WristBridgeConnection: ObservableObject {
             identityPrivateKey = WristBridgeInstallationIdentity.loadOrCreate()
         }
         guard let identityPrivateKey else {
-            fail("无法准备 Wrist Remote 独立身份")
+            fail("无法读取本机配对身份")
             return
         }
         let privateKey = Curve25519.KeyAgreement.PrivateKey()
@@ -1959,7 +2106,7 @@ final class WristBridgeConnection: ObservableObject {
                 guard let self, generation == self.connectionGeneration else { return }
                 if let data { self.consume(data, generation: generation) }
                 if complete || error != nil {
-                    self.fail("腕上遥控桥连接已断开")
+                    self.fail("智表连接已断开")
                 } else {
                     self.receiveNext(generation: generation)
                 }
@@ -1970,7 +2117,7 @@ final class WristBridgeConnection: ObservableObject {
     private func consume(_ data: Data, generation: Int) {
         receiveBuffer.append(data)
         guard receiveBuffer.count <= 2 * 1_024 * 1_024 else {
-            fail("腕上遥控桥返回数据过大")
+            fail("智表返回数据过大")
             return
         }
         while let newline = receiveBuffer.firstIndex(of: 0x0A) {
@@ -1981,7 +2128,7 @@ final class WristBridgeConnection: ObservableObject {
                       WristBridgeWireMessage.self,
                       from: frame
                   ) else {
-                fail("腕上遥控桥返回了无效握手数据")
+                fail("智表返回了无效握手数据")
                 return
             }
             handleEnvelope(message, generation: generation)
@@ -1994,7 +2141,7 @@ final class WristBridgeConnection: ObservableObject {
                   sessionKey == nil,
                   Self.acceptsServerKey(envelope)
             else {
-                fail("发现的 Mac 不是 WristRemoteBridge")
+                fail("未识别到「智表」服务，请确认 Mac 端已打开")
                 return
             }
             establishSession(envelope, generation: generation)
@@ -2004,7 +2151,7 @@ final class WristBridgeConnection: ObservableObject {
               envelope.type == "secure",
               let message = decrypt(envelope)
         else {
-            fail("腕上遥控桥握手顺序或加密数据无效")
+            fail("智表握手顺序或加密数据无效")
             return
         }
         handleSecure(message, generation: generation)
@@ -2111,7 +2258,7 @@ final class WristBridgeConnection: ObservableObject {
               ),
               let signature = try? identityPrivateKey.signature(for: proof)
         else {
-            fail("无法签署 Wrist Remote 客户端身份")
+            fail("无法验证本机配对身份")
             return
         }
         didSendClientAuthentication = true
@@ -2146,7 +2293,7 @@ final class WristBridgeConnection: ObservableObject {
                 )
             guard let internetRelayDirective else {
                 _ = applyInternetRelayProvisioning(.clear)
-                fail("WristRemoteBridge 未明确声明公网遥控配置状态")
+                fail("Mac 端未返回网络配置，请把两端「智表」更新到同一版本")
                 return
             }
             guard !isConnected,
@@ -2158,7 +2305,7 @@ final class WristBridgeConnection: ObservableObject {
                   let catalogEnvelope = Self.codexConversationCatalogEnvelope(from: message),
                   (conversationCapability || message.codexConversationCatalog == nil)
             else {
-                fail("WristRemoteBridge 身份或协议能力不完整")
+                fail("Mac 端的身份或功能信息不完整，请检查「智表」版本")
                 return
             }
             if trustedServerIdentityFingerprint == nil {
@@ -2186,7 +2333,7 @@ final class WristBridgeConnection: ObservableObject {
             supportsCodexConversations = conversationCapability
             supportsPhoneButtonTriggers = Set(message.capabilities ?? [])
                 .contains(WristDirectBridgeProtocol.buttonTriggerCapability)
-            watchApplicationTitles = Self.normalizedTitles(message.watchApplicationTitles ?? [:])
+            watchApplicationTitles = WatchActionProfileWire.applicationTitles(message.watchApplicationTitles ?? [:])
             applyCodexTaskUpdate(taskUpdate)
             applyCodexConversationCatalog(
                 conversationCapability ? catalogEnvelope.catalog : nil
@@ -2215,14 +2362,13 @@ final class WristBridgeConnection: ObservableObject {
             pendingServerIdentityLocallyApproved = false
             state = .connected
             supportsControlCenter = message.capabilities?.contains(WristBridgeWireMessage.controlCenterCapability) == true
-            controlTargets = message.controlTargets ?? []
             activeDirectRoute = attemptedDirectRoute
             reconnectAttempt = 0
             reconnectTask?.cancel()
             reconnectTask = nil
 
         case "watchApplicationTitles":
-            watchApplicationTitles = Self.normalizedTitles(message.watchApplicationTitles ?? [:])
+            watchApplicationTitles = WatchActionProfileWire.applicationTitles(message.watchApplicationTitles ?? [:])
 
         case "readingControl":
             if let command = message.controlCommand {
@@ -2261,7 +2407,8 @@ final class WristBridgeConnection: ObservableObject {
             }
 
         case "livenessAck":
-            if let targets = message.controlTargets { controlTargets = targets }
+            controlTargetProbe.receive(message, generation: generation)
+            phoneLinkProbe.receive(message, generation: generation)
             guard WristBridgeWireMessage.isValidProbeID(message.probeID),
                   let probeID = message.probeID
             else { return }
@@ -2277,10 +2424,7 @@ final class WristBridgeConnection: ObservableObject {
             let isAcceptedInvalidation = profileQueue.pendingRevision == nil
                 && message.type == "watchProfileRejected"
                 && message.profileRevision == profileQueue.acceptedRevision
-            guard hasMatchingPending || isAcceptedInvalidation else {
-                watchActionProfileError = "忽略了过期的映射确认"
-                return
-            }
+            guard hasMatchingPending || isAcceptedInvalidation else { return }
             if hasMatchingPending {
                 profileTimeoutTask?.cancel()
                 profileTimeoutTask = nil
@@ -2293,10 +2437,9 @@ final class WristBridgeConnection: ObservableObject {
             let next: Int?
             switch completion {
             case .stale:
-                watchActionProfileError = "忽略了过期的映射确认"
                 return
             case .invalidated:
-                watchActionProfileError = message.detail ?? "Mac 已撤销当前独立映射"
+                watchActionProfileError = message.detail ?? "Mac 已撤销当前按键设置"
                 next = nil
             case let .ready(revision):
                 profileRetryCount = 0
@@ -2311,7 +2454,7 @@ final class WristBridgeConnection: ObservableObject {
                    let rejectedRevision = message.profileRevision,
                    desiredProfile?.revision == rejectedRevision {
                     watchActionProfileError = message.detail
-                        ?? "语音进行中，结束后将自动重试独立映射"
+                        ?? "语音结束后将自动同步按键"
                     scheduleBusyProfileRetry(
                         revision: rejectedRevision,
                         generation: generation
@@ -2322,7 +2465,7 @@ final class WristBridgeConnection: ObservableObject {
                     profileBusyRetryCount = 0
                     profileBusyWaitingRevision = nil
                     watchActionProfileError = revision == nil
-                        ? (message.detail ?? "腕上遥控桥拒绝了独立映射")
+                        ? (message.detail ?? "Mac 未接受这组按键设置")
                         : nil
                 }
                 next = revision
@@ -2524,10 +2667,10 @@ final class WristBridgeConnection: ObservableObject {
             )
 
         case "denied":
-            fail(message.detail ?? "Mac 拒绝了 Wrist Remote 配对")
+            fail(message.detail ?? "Mac 拒绝了本次配对")
 
         case "error":
-            state = .connectedWithError(message.detail ?? "腕上遥控桥无法执行该动作")
+            state = .connectedWithError(message.detail ?? "智表无法执行该动作")
 
         default:
             break
@@ -2538,9 +2681,19 @@ final class WristBridgeConnection: ObservableObject {
         guard profile.revision == revision,
               let message = Self.profileUpdateMessage(profile)
         else {
-            watchActionProfileError = "独立映射无法编码"
+            watchActionProfileError = "无法读取按键设置"
             return
         }
+        #if DEBUG
+        if !networkingEnabled {
+            let reject = rejectNextSimulatedProfile
+            rejectNextSimulatedProfile = false
+            _ = profileQueue.complete(type: reject ? "watchProfileRejected" : "watchProfileReady",
+                                      revision: revision)
+            watchActionProfileError = reject ? "模拟 Mac 暂未接受按键设置" : nil
+            return
+        }
+        #endif
         sendSecure(message)
         scheduleProfileTimeout(revision: revision, generation: connectionGeneration)
     }
@@ -2549,20 +2702,20 @@ final class WristBridgeConnection: ObservableObject {
         profileTimeoutTask?.cancel()
         profileTimeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(5))
-            guard let self,
-                  !Task.isCancelled,
-                  generation == connectionGeneration,
-                  profileQueue.timeout(revision: revision)
-            else { return }
-            acceptedWatchProfileRevision = nil
-            if profileRetryCount < 1,
-               desiredProfile?.revision == revision,
-               let desiredProfile {
-                profileRetryCount += 1
-                _ = profileQueue.request(revision)
-                sendProfile(desiredProfile, revision: revision)
-            } else {
-                watchActionProfileError = "独立映射确认超时"
+            guard let self, !Task.isCancelled, generation == connectionGeneration,
+                  isConnected, let desiredProfile,
+                  desiredProfile.revision == profileQueue.desiredRevision else { return }
+            switch profileQueue.handleTimeout(revision: revision, retryAvailable: profileRetryCount < 1) {
+            case .ignored:
+                return
+            case let .send(latest, isRetry):
+                profileRetryCount = isRetry ? profileRetryCount + 1 : 0
+                acceptedWatchProfileRevision = nil
+                watchActionProfileError = nil
+                sendProfile(desiredProfile, revision: latest)
+            case .exhausted:
+                acceptedWatchProfileRevision = nil
+                watchActionProfileError = "Mac 未及时确认按键设置"
             }
         }
     }
@@ -2575,7 +2728,7 @@ final class WristBridgeConnection: ObservableObject {
         ) else {
             profileBusyRetryTask?.cancel()
             profileBusyRetryTask = nil
-            watchActionProfileError = "语音进行中，回到前台或语音结束后将自动重试独立映射"
+            watchActionProfileError = "回到前台或语音结束后将自动同步按键"
             return
         }
         guard let delayMilliseconds = WatchProfileBusyRetryPolicy.delayMilliseconds(
@@ -2583,7 +2736,7 @@ final class WristBridgeConnection: ObservableObject {
         ) else {
             profileBusyRetryTask?.cancel()
             profileBusyRetryTask = nil
-            watchActionProfileError = "语音持续占用，独立映射保持不变；语音结束或再次进入前台后自动重试"
+            watchActionProfileError = "语音进行中，当前按键保持不变。语音结束或再次进入前台后自动同步"
             return
         }
         profileBusyRetryCount += 1
@@ -2999,7 +3152,7 @@ final class WristBridgeConnection: ObservableObject {
                       connection === self.connection,
                       generation == self.connectionGeneration
                 else { return }
-                self.fail("向腕上遥控桥发送失败")
+                self.fail("向智表发送失败")
             }
         })
     }
@@ -3015,7 +3168,8 @@ final class WristBridgeConnection: ObservableObject {
 
     private func fail(_ detail: String) {
         supportsControlCenter = false
-        controlTargets = []
+        controlTargetProbe.cancel()
+        phoneLinkProbe.cancel()
         for id in Array(controlCompletions.keys) {
             completeControl(.init(id: id, accepted: false, detail: "连接中断，结果未确认；不会自动重发"))
         }
@@ -3129,8 +3283,9 @@ final class WristBridgeConnection: ObservableObject {
     }
 
     private func resetConnection(sendVoiceCancel: Bool) {
+        resetWatchSession()
         supportsControlCenter = false
-        controlTargets = []
+        phoneLinkProbe.cancel()
         for id in Array(controlCompletions.keys) { completeControl(.init(id: id, accepted: false, detail: "连接中断，结果未确认；不会重发")) }
         for receipt in phoneButtonReceiptLedger.disconnect() {
             completePhoneButtonReceipt(receipt)
@@ -3209,17 +3364,6 @@ final class WristBridgeConnection: ObservableObject {
         // Keep the last task and outcome as stale display state. Connectivity
         // gates all actions, and retaining the identity lets Watch preserve a
         // draft and its submission ID across a temporary Mac disconnect.
-    }
-
-    private nonisolated static func normalizedTitles(
-        _ titles: [String: String]
-    ) -> [String: String] {
-        Dictionary(uniqueKeysWithValues: titles.compactMap { rawID, rawTitle in
-            guard let id = UUID(uuidString: rawID) else { return nil }
-            let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !title.isEmpty else { return nil }
-            return (id.uuidString, title)
-        })
     }
 
     private nonisolated static func pairingCode(_ key: SymmetricKey) -> String {

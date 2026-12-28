@@ -52,6 +52,8 @@ enum WatchRemoteProtocol {
         case favorites
         case buttonTitles
         case actionProfileReady
+        case buttonCapabilities
+        case buttonCommit
         case profileRevision
         case accepted
         case requestID
@@ -80,6 +82,7 @@ enum WatchRemoteProtocol {
         case controlCenter
         case controlTargetList
         case buttonEvent
+        case buttonCommit
         case voiceStart
         case voiceStop
         case voiceCancel
@@ -421,6 +424,12 @@ enum WatchRemoteProtocol {
         )
         if let profileRevision = status.profileRevision {
             message[Key.profileRevision.rawValue] = profileRevision
+        }
+        if status.isMacConnected, status.isActionProfileReady,
+           let capabilities = status.buttonCapabilities,
+           capabilities.isValid(for: status.profileRevision),
+           let data = try? JSONEncoder().encode(capabilities) {
+            message[Key.buttonCapabilities.rawValue] = data
         }
         if let detail = status.detail, !detail.isEmpty {
             message[Key.detail.rawValue] = detail
@@ -769,6 +778,15 @@ enum WatchRemoteProtocol {
             key: Key.actionProfileReady.rawValue
         ) == true && profileRevision != nil
 
+        // Older peers omit the extension. A malformed extension must never
+        // silently switch a modern peer back to raw press/release events.
+        var capabilities: WristButtonCapabilities?
+        if let payload = message[Key.buttonCapabilities.rawValue] {
+            guard isMacConnected, isActionProfileReady, let data = payload as? Data, data.count <= 2_048,
+                  let decoded = try? JSONDecoder().decode(WristButtonCapabilities.self, from: data),
+                  decoded.isValid(for: profileRevision) else { return nil }
+            capabilities = decoded
+        }
         return WatchRemoteStatus(
             isMacConnected: isMacConnected,
             macName: message[Key.macName.rawValue] as? String ?? "Mac",
@@ -776,7 +794,8 @@ enum WatchRemoteProtocol {
             detail: message[Key.detail.rawValue] as? String,
             buttonTitles: buttonTitles,
             isActionProfileReady: isActionProfileReady,
-            profileRevision: profileRevision
+            profileRevision: profileRevision,
+            buttonCapabilities: capabilities
         )
     }
 
@@ -1453,6 +1472,15 @@ struct WatchRemoteStatusHandshake: Equatable, Sendable {
 }
 
 enum WatchConnectivityRecoveryPolicy {
+    // A cold request may wake iOS, probe its old socket, then reconnect to the Mac.
+    // A periodic check must never keep an existing route usable for that long.
+    static let phoneProbeMilliseconds = 1_000
+    static let phoneRecoveryMilliseconds = 10_000
+    static func statusReplyTimeout(keepingLiveRoute: Bool) -> Duration {
+        if keepingLiveRoute { return .seconds(6) }
+        return .milliseconds(phoneProbeMilliseconds + phoneRecoveryMilliseconds + 2_000)
+    }
+
     static let statusRetryDelays: [TimeInterval] = [1, 2, 4, 8]
     static let steadyStateStatusRetryDelay: TimeInterval = 15
     static let healthyStatusRefreshInterval: TimeInterval = 8
@@ -1498,11 +1526,13 @@ struct WatchRemoteStatus: Equatable, Sendable {
     let buttonTitles: [WatchRemoteCommand: String]
     let isActionProfileReady: Bool
     let profileRevision: Int?
+    var buttonCapabilities: WristButtonCapabilities? = nil
 
     func requiresInteractionReset(from previous: WatchRemoteStatus) -> Bool {
         previous.isMacConnected != isMacConnected
             || previous.isActionProfileReady != isActionProfileReady
             || previous.profileRevision != profileRevision
+            || previous.buttonCapabilities != buttonCapabilities
     }
 
     static let unavailable = WatchRemoteStatus(

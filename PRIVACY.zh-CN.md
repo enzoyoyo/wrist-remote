@@ -12,6 +12,14 @@ Wrist Remote 是自托管软件。本仓库维护者不为项目运营 Relay、�
 
 Codex 语音是与之隔离的路径，不使用 macOS Speech 识别或剪贴板。Watch 通过实时、已认证的链路发送受限 PCM 分包；Mac 把它们写入 Bridge 自有目录中的临时 WAV，目录权限为 `0700`、文件权限为 `0600`，录音最长两分钟。Bridge 使用当前 Codex 的 ChatGPT 登录态，把录音交给 Codex 第一方转写接口（`https://chatgpt.com/backend-api/transcribe`），再把返回文字排入所选任务。这需要联网，不是设备端转写。登录令牌仅通过本机 app-server 获取并短暂保留在内存中，不跟随重定向，不使用磁盘 HTTP 缓存。凭据、转写、路径和音频字节不进入日志或幂等账本。取消或断线时删除部分录音，转写与投递返回后删除已完结录音；Bridge 启动时只清理自身超过 24 小时的 `watch-*.wav`。
 
+## 配对、录音与提词
+
+配对二维码和链接包含连接地址等设备信息。点「复制配对链接」会把链接写入系统剪贴板，可能被同一用户的其他应用读取。请只在自己的设备间传递。手机与手表直连使用不同的信任记录。Mac 上的「撤销所有设备授权」保留已经保存的录音和按键配置。
+
+选择「保存录音」后，完成的 M4A 存放在 Mac 用户的 `Library/Application Support/<Bridge Bundle ID>/Recordings`。最近列表仅展示五条，不会自动清理早期录音。需要删除时，请从「语音与录音」打开文件夹，在访达中移除相应文件。「无线麦」会把音频交给选定的虚拟输出，接收软件可自行处理和保存。
+
+提词正文留在阅读设备上。会话编号、标题、段落序号、总段数、播放状态和速度会发给 Mac。已配对的控制端能够看到目标名称和进度。标题也请避免填写敏感内容。
+
 ## 可选 Tailscale 私有网络
 
 私有网络模式会在 iPhone Keychain 中保存启用状态以及经过校验的 Mac 官方 Tailscale 专用 IP。仅私有网络构建会拒绝 DNS 名称、URL、端口、凭据、公网 IP 和无关私网 IP。Mac 唯一的 Tailscale 专属偏好是是否启用独立 listener。与 Tailscale 配置分开，Mac Keychain 保存直连协议身份及信任的 iPhone 指纹，iPhone Keychain 保存固定的 Mac 指纹。Wrist Remote 不保存 Tailscale 账号凭据、auth key、tailnet 策略或 Termius SSH 凭据。

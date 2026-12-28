@@ -170,6 +170,30 @@ final class WristDirectBridgeHTTPTests: XCTestCase {
         XCTAssertEqual(try fixture.send(.init(type: "controlTargets")).last?.type, "controlTargets")
     }
 
+    func testControlProbesAndReaderReceiptsCarryTheCurrentPosition() throws {
+        let fixture = HTTPFixture(test: self)
+        defer { fixture.close() }
+        try fixture.handshake()
+        var session = WristReadingSessionState(id: UUID(), title: "样稿", page: 0, pageCount: 2,
+                                               isPlaying: false, speed: 1)
+        fixture.client.controlTargetsProvider = { [session] in [session.target] }
+        let probe = UUID().uuidString
+        let initial = try XCTUnwrap(fixture.send(.init(type: "livenessProbe", probeID: probe)).last)
+        XCTAssertEqual(initial.probeID, probe)
+        XCTAssertEqual(initial.controlTargets, [session.target])
+        let command = WristControlCommand(targetID: session.targetID, action: .nextPage)
+        XCTAssertTrue(session.perform(command.action))
+        fixture.client.onControlCommand = { [weak client = fixture.client, session] command, completion in
+            client?.controlTargetsProvider = { [session.target] }
+            completion(.init(id: command.id, accepted: true, detail: "已翻页"))
+        }
+        let updated = try XCTUnwrap(fixture.send(.init(type: "control", controlCommand: command)).last)
+        XCTAssertEqual(updated.controlReceipt?.id, command.id)
+        XCTAssertEqual(updated.controlTargets, [session.target])
+        XCTAssertEqual(updated.controlTargets?.first?.reading?.page, 1)
+        XCTAssertFalse(updated.controlTargets?.first?.actions.contains(.nextPage) ?? true)
+    }
+
     func testChangedProfileRejectsPreviouslyAcknowledgedButtonRevision() throws {
         let fixture = HTTPFixture(test: self)
         defer { fixture.close() }
@@ -247,6 +271,65 @@ final class WristDirectBridgeHTTPTests: XCTestCase {
         XCTAssertTrue(firstClosed)
     }
 
+    /// Exercise both shipping endpoints together. Only the HTTP socket,
+    /// hardware key dispatch and reading device are replaced by local doubles.
+    @MainActor
+    func testWatchClientInteroperatesWithMacForAllGesturesAndLiveReading() async throws {
+        let fixture = HTTPFixture(test: self)
+        let identity = P256.Signing.PrivateKey()
+        let direct = WristDirectBridgeClient(
+            deviceName: "Test Watch", identityProvider: { identity },
+            exchange: { try await fixture.respond(to: $0) }, pollInterval: 30
+        )
+        defer { direct.setSceneActive(false); fixture.close() }
+
+        var gestures: [String] = []
+        var reader = WristReadingSessionState(id: UUID(), title: "提词测试", page: 0, pageCount: 3,
+                                              isPlaying: false, speed: 1)
+        let mac = WristControlTarget(id: "mac", name: "Mac", kind: .mac, detail: "Fixture", actions: [.click])
+        fixture.client.controlTargetsProvider = { [mac, reader.target] }
+        fixture.client.onControlCommand = { command, reply in
+            let accepted = command.targetID == reader.targetID && reader.perform(command.action)
+            reply(.init(id: command.id, accepted: accepted, detail: "Reader"))
+        }
+        fixture.client.onWatchButtonTrigger = { button, trigger, revision, _, reply in
+            gestures.append("\(button.rawValue).\(trigger.rawValue)")
+            reply(revision == 1)
+        }
+        direct.configure(fixture.configuration)
+        direct.setSceneActive(true)
+        let deadline = ContinuousClock.now + .seconds(6)
+        while !direct.isReady && ContinuousClock.now < deadline {
+            if case .failed(let message) = direct.state { return XCTFail(message) }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard direct.isControlReady else { return XCTFail("Both legitimate endpoints must agree on capabilities") }
+        XCTAssertEqual(direct.snapshot?.revision, fixture.profile.revision)
+        XCTAssertEqual(direct.controlTargets.map(\.id), ["mac", reader.targetID])
+        var expected: [String] = []
+        var identifiers = Set<String>()
+        for key in WatchRemoteCommand.allCases {
+            for trigger in WristInternetRelayButtonTrigger.allCases {
+                let result = try await direct.sendButton(command: key, trigger: trigger, profileRevision: 1,
+                    issuedAtEpochMilliseconds: Int64(Date().timeIntervalSince1970 * 1_000))
+                XCTAssertTrue(identifiers.insert(try XCTUnwrap(result.requestID)).inserted)
+                XCTAssertEqual(result.accepted, true)
+                expected.append("\(key.wireButtonID).\(trigger.rawValue)")
+            }
+        }
+        XCTAssertEqual(identifiers.count, 36)
+        XCTAssertEqual(fixture.queue.sync { gestures }, expected)
+        let id = try XCTUnwrap(direct.controlTargets.last?.id)
+        for (index, action) in [WristControlCommand.Action.nextPage, .nextPage, .sessionPlayPause].enumerated() {
+            let command = WristControlCommand(targetID: id, action: action)
+            let result = try await direct.sendControl(command)
+            XCTAssertEqual(result.id, command.id)
+            XCTAssertTrue(result.accepted)
+            XCTAssertEqual(direct.controlTargets.last?.reading?.page, [1, 2, 0][index])
+        }
+        XCTAssertEqual(direct.controlTargets.last?.reading?.playing, true)
+    }
+
     private final class HTTPFixture {
         let queue = DispatchQueue(label: "WristRemote.HTTP.fixture")
         let transport: WristDirectHTTPSessionTransport
@@ -279,6 +362,31 @@ final class WristDirectBridgeHTTPTests: XCTestCase {
             client.canApproveIdentity = { _ in true }
             client.onWatchProfileUpdate = { _, completion in completion(.accepted) }
             queue.sync { client.start() }
+        }
+
+        var configuration: WristDirectBridgeConfiguration {
+            .init(endpoint: "http://192.168.1.42:60929/v1/bridge",
+                  serverIdentityPublicKey: serverIdentity.publicKey.rawRepresentation.base64EncodedString(),
+                  serverName: "Fixture Mac")
+        }
+
+        func respond(to request: URLRequest) async throws -> (Data, URLResponse) {
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.absoluteString, configuration.endpoint)
+            XCTAssertEqual(request.httpMethod, "POST")
+            let wire = try JSONDecoder().decode(WristDirectBridgeHTTPRequest.self, from: XCTUnwrap(request.httpBody))
+            if wire.message.type == "hello" { XCTAssertNil(wire.sessionID) }
+            else { XCTAssertEqual(wire.sessionID, transport.id) }
+            let result: WristDirectBridgeHTTPResponse = try await withCheckedThrowingContinuation { continuation in
+                // Submit on the transport's serial queue. The completion
+                // resumes this task after the queued response is flushed.
+                queue.sync {
+                    transport.exchange(wire.message) { response in continuation.resume(with: response) }
+                }
+            }
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200,
+                httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"]))
+            return (try JSONEncoder().encode(result), response)
         }
 
         func close() { queue.sync { client.cancel() } }

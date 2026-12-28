@@ -5,7 +5,6 @@ import Foundation
 /// approval or a device private key. Both devices must still approve the code.
 struct WristPairingLink: Codable, Equatable {
     static let port = 60_927
-    private static let storageKey = "WristRemote.pairedMacAddress.v1"
 
     let host: String
     let serverIdentityPublicKey: String
@@ -45,11 +44,15 @@ struct WristPairingLink: Codable, Equatable {
     ) throws -> WristPairingLink {
         let normalizedHost = host.hasPrefix("[") && host.hasSuffix("]")
             ? String(host.dropFirst().dropLast()) : host
+        guard normalizedHost.utf8.count <= 80, !normalizedHost.contains("["),
+              !normalizedHost.contains("]"), !normalizedHost.utf8.contains(0),
+              host == normalizedHost || normalizedHost.contains(":")
+        else { throw WristPairingLinkError.invalidLink }
         let isPrivateHost = WristDirectBridgeConfiguration.isPrivateLiteral(normalizedHost)
             || WristPrivateNetworkHostValidator.normalizedHost(
                 normalizedHost, allowMagicDNS: false
             ) == normalizedHost
-        guard isPrivateHost, normalizedHost.count <= 80,
+        guard isPrivateHost,
               let key = Data(base64Encoded: publicKey), key.count == 64,
               key.base64EncodedString() == publicKey,
               WristDirectBridgeConfiguration.isValidServerIdentityPublicKey(publicKey),
@@ -66,21 +69,22 @@ struct WristPairingLink: Codable, Equatable {
         identityFingerprint == fingerprint
     }
 
-    static func load(defaults: UserDefaults = .standard) -> WristPairingLink? {
-        guard let data = defaults.data(forKey: storageKey),
-              let target = try? JSONDecoder().decode(Self.self, from: data)
-        else { return nil }
-        return try? validated(host: target.host, publicKey: target.serverIdentityPublicKey,
-                              serverName: target.serverName)
-    }
-
-    func save(defaults: UserDefaults = .standard) {
-        guard let data = try? JSONEncoder().encode(self) else { return }
-        defaults.set(data, forKey: Self.storageKey)
-    }
-
-    static func clear(defaults: UserDefaults = .standard) {
-        defaults.removeObject(forKey: storageKey)
+    /// Encode only a link that this same version of the phone can consume.
+    var pairingURL: URL? {
+        guard let value = try? Self.validated(host: host, publicKey: serverIdentityPublicKey,
+                                              serverName: serverName) else { return nil }
+        var components = URLComponents()
+        components.scheme = "wristremote"
+        components.host = "pair"
+        components.queryItems = [
+            URLQueryItem(name: "version", value: "1"),
+            URLQueryItem(name: "host", value: value.host),
+            URLQueryItem(name: "port", value: String(Self.port)),
+            URLQueryItem(name: "identity", value: value.serverIdentityPublicKey),
+            URLQueryItem(name: "name", value: value.serverName),
+        ]
+        guard let url = components.url, url.absoluteString.utf8.count <= 4_096 else { return nil }
+        return url
     }
 }
 
@@ -91,26 +95,9 @@ enum WristPairingLinkError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidLink:
-            return "配对链接无效。请用 iPhone 相机扫描腕上遥控桥的新二维码，或粘贴完整链接。"
+            return "配对链接无效。请用 iPhone 相机扫描 Mac 上「智表」的新二维码，或粘贴完整链接。"
         case .identityMismatch:
             return "二维码中的 Mac 与已信任身份不一致，未更换连接。请核对 Mac；只有确实更换设备时才使用配对管理。"
         }
-    }
-}
-
-/// A saved numeric address is a one-shot connection hint. It must not suppress
-/// Bonjour indefinitely after DHCP or a Wi-Fi change; the identity pin is kept
-/// independently by the connection and applies to every discovered endpoint.
-struct WristPairingRoutePolicy {
-    private(set) var hasTriedAddress = false
-
-    mutating func takeAddressAttempt() -> Bool {
-        guard !hasTriedAddress else { return false }
-        hasTriedAddress = true
-        return true
-    }
-
-    mutating func resetForImportedLink() {
-        hasTriedAddress = false
     }
 }

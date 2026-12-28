@@ -2,6 +2,7 @@
 
 emulate -LR zsh
 set -euo pipefail
+umask 077
 
 readonly SCRIPT_DIR="${0:A:h}"
 readonly REPO_ROOT="${SCRIPT_DIR:h}"
@@ -17,23 +18,26 @@ EXISTING_INSTALL_REQUIRED='NO'
 EXISTING_INSTALL_TEAM_ID=''
 
 DRY_RUN=0
+RENEW_ONLY=0
+DEFERRED_LAUNCH=0
 ALLOW_WATCH_FIRST_INSTALL=0
 WATCH_INSTALL_CLASSIFICATION=''
 TEMP_ROOT=''
 
 usage() {
   /bin/cat <<'USAGE'
-Wrist Remote 真机签名与安装 / Device signing and installation
+智表 真机签名与安装 / Device signing and installation
 
 用法：
   scripts/install-devices.command
   scripts/install-devices.command --dry-run
+  scripts/install-devices.command --renew
   scripts/install-devices.command --allow-watch-first-install
   scripts/install-devices.command --help
 
 默认行为：
   1. 优先使用 xcode-select 指向的完整稳定版 Xcode；否则选择最高稳定版。
-  2. 自动选择唯一可用的真机 iPhone 和 Apple Watch。
+  2. 自动选择唯一可用的 iPhone 和 Apple Watch。受控升级可根据原签名筛选。
   3. 从钥匙串唯一的 Apple Development 身份临时取得 Team ID。
   4. 先按 Apple Watch UDID 构建，再构建 iPhone 伴侣 App。
   5. 校验历史升级身份、当前 Team、现装 App 身份及三个 App 包的描述文件。
@@ -46,6 +50,7 @@ Wrist Remote 真机签名与安装 / Device signing and installation
   WRIST_IPHONE_UDID    目标 iPhone UDID
   WRIST_WATCH_UDID     目标 Apple Watch UDID
 
+--renew 只给原设备上的同一应用原位续签，不能与首次安装选项一起使用。
 --dry-run 只执行只读前置检查，不构建、不注册设备、不签名、不安装、不启动。
 --allow-watch-first-install 仅允许在已确认没有旧 App 的 Watch 上首次安装；
 iPhone 的原位升级和原 Team 校验仍然保留。
@@ -68,6 +73,7 @@ die() {
 }
 
 cleanup() {
+  (( ZSH_SUBSHELL == 0 )) || return 0
   if [[ -n "$TEMP_ROOT" && -d "$TEMP_ROOT" ]]; then
     local allowed_prefix="${TMPDIR:-/tmp}/WristRemoteInstall."
     if [[ "$TEMP_ROOT" == ${allowed_prefix}* ]]; then
@@ -77,7 +83,12 @@ cleanup() {
     fi
   fi
 }
-trap cleanup EXIT
+# Under ERR_EXIT, a failing command inside a zsh function can exit the
+# script without an EXIT trap. Clean its private staging directory on ZERR too.
+trap cleanup EXIT ZERR
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
 
 read_config_setting() {
   local key="$1"
@@ -174,11 +185,18 @@ path, expected, label, existing_required = sys.argv[1:]
 with open(path, encoding="utf-8") as handle:
     document = json.load(handle)
 
-if document.get("info", {}).get("outcome") != "success":
+if (not isinstance(document, dict) or not isinstance(document.get("info"), dict)
+        or document["info"].get("outcome") != "success" or not isinstance(document.get("result"), dict)):
     print(f"{label} 的已安装 App 身份查询未成功。", file=sys.stderr)
     raise SystemExit(2)
 
-apps = document.get("result", {}).get("apps", [])
+apps = document.get("result", {}).get("apps")
+if not isinstance(apps, list) or any(
+    not isinstance(item, dict) or not isinstance(item.get("bundleIdentifier"), str)
+    or not item["bundleIdentifier"].strip() for item in apps
+):
+    print(f"{label} 的 App 记录不完整，无法确认现有安装。", file=sys.stderr)
+    raise SystemExit(2)
 exact = [item for item in apps if item.get("bundleIdentifier") == expected]
 
 def is_related(item):
@@ -194,7 +212,9 @@ def is_related(item):
         for key in ("name", "displayName", "localizedName", "executable")
     ).lower()
     compact_names = names.replace(" ", "").replace("-", "")
-    return "wristremote" in bundle or "wristremote" in compact_names
+    return "wristremote" in bundle or any(
+        name in compact_names for name in ("wristremote", "智表", "腕上遥控")
+    )
 
 related_other = [
     item
@@ -204,12 +224,15 @@ related_other = [
 
 if related_other:
     print(
-        f"{label} 上检测到 {len(related_other)} 个不同身份的 Wrist Remote；"
+        f"{label} 上检测到 {len(related_other)} 个不同身份的智表；"
         "为避免生成重复 App，已停止安装。",
         file=sys.stderr,
     )
     raise SystemExit(3)
 
+if len(exact) > 1:
+    print(f"{label} 返回了重复的应用身份，安装已停止。", file=sys.stderr)
+    raise SystemExit(5)
 if exact:
     print("exact")
     raise SystemExit(0)
@@ -225,6 +248,50 @@ print("fresh")
 PY
 }
 
+read_device_inventory() {
+  /usr/bin/python3 -B - "$SCRIPT_DIR/lib" "$@" <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+sys.path.insert(0, sys.argv[1])
+from mobile_upgrade import load_inventory, read_app_inventory, recover_omitted_app
+device, destination, *recheck = sys.argv[2:]
+try:
+    if recheck:
+        bundle, reviewed = recheck
+        recover_omitted_app(device, bundle, Path(reviewed) if reviewed else None, Path(destination))
+    else:
+        read_app_inventory(device, Path(destination))
+        load_inventory(Path(destination), device)
+except ValueError:
+    raise SystemExit("回读的应用列表不完整，或与所选设备、原安装不一致。")
+except (OSError, subprocess.SubprocessError):
+    raise SystemExit("设备连接中断。请解锁设备并保持连接后重试。")
+PY
+}
+
+# A successful CoreDevice call can omit an app even on the first inventory.
+# Retry reads only, never an install. A duplicate, a mismatch or invalid data
+# must still stop the upgrade, including when checking the just-installed app.
+classify_with_inventory_recheck() {
+  local udid="$1" apps_json="$2" bundle_id="$3" label="$4" required="$5" reviewed="$6"
+  local reason="$apps_json.reason" classification verdict=0
+  classification="$(classify_installed_apps "$apps_json" "$bundle_id" "$label" "$required" 2>"$reason")" \
+    || verdict=$?
+  case "$verdict" in
+    0) print -r -- "$classification" ;;
+    4)
+      print -u2 -- "$label 本次列表未显示应用，正在按应用标识和完整列表分别复核。"
+      read_device_inventory "$udid" "$apps_json" "$bundle_id" "$reviewed" || return 1
+      classify_installed_apps "$apps_json" "$bundle_id" "$label" YES
+      ;;
+    *)
+      /bin/cat "$reason" >&2
+      return "$verdict"
+      ;;
+  esac
+}
+
 verify_existing_install_identity() {
   local udid="$1"
   local bundle_id="$2"
@@ -237,20 +304,38 @@ verify_existing_install_identity() {
     require_existing='NO'
   fi
 
-  if ! /usr/bin/xcrun devicectl device info apps \
-      --device "$udid" \
-      --include-default-apps \
-      --timeout 30 \
-      --quiet \
-      --json-output "$apps_json"; then
-    die "$label 的已安装 App 身份无法读取；已停止安装。"
+  local reviewed="$TEMP_ROOT/verified-$slug.json"
+  local prior=""
+  # Once an existing installation was found, a missing record at the second
+  # gate cannot silently change an upgrade into a first install.
+  if [[ -f "$reviewed" ]]; then
+    require_existing=YES
+    prior="$reviewed"
   fi
+  read_device_inventory "$udid" "$apps_json" \
+    || die "$label 的已安装 App 身份无法读取，已停止安装。"
 
-  if ! classification="$(
-    classify_installed_apps \
-      "$apps_json" "$bundle_id" "$label" "$require_existing"
-  )"; then
-    die "$label 的原位升级身份校验失败。"
+  classification="$(classify_with_inventory_recheck "$udid" "$apps_json" "$bundle_id" "$label" "$require_existing" "$prior")" \
+    || die "$label 的原位升级身份校验失败。"
+  if [[ "$classification" == exact ]]; then
+    if ! /usr/bin/python3 -B - "$SCRIPT_DIR/lib" "$udid" "$bundle_id" "$apps_json" "$prior" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from mobile_upgrade import verify_reviewed_install
+
+device, bundle, current, previous = sys.argv[2:]
+try:
+    verify_reviewed_install(device, bundle, Path(current), Path(previous) if previous else None)
+except (ValueError, OSError):
+    raise SystemExit(1)
+PY
+    then
+      die "$label 的原安装信息不完整或已发生变化，已停止升级。"
+    fi
+    if [[ -z "$prior" ]]; then
+      /bin/cp "$apps_json" "$reviewed" || die "$label 无法保存本次校验结果。"
+    fi
   fi
 
   [[ "$slug" != watch ]] || WATCH_INSTALL_CLASSIFICATION="$classification"
@@ -377,6 +462,9 @@ verify_mobile_signing_continuity() {
 
 for argument in "$@"; do
   case "$argument" in
+    --renew)
+      RENEW_ONLY=1
+      ;;
     --dry-run)
       DRY_RUN=1
       ;;
@@ -584,11 +672,16 @@ select_device() {
   local label="$2"
   local requested="${3:-}"
 
-  /usr/bin/python3 - "$DEVICES_JSON" "$platform" "$label" "$requested" <<'PY'
+  local bundle="$IOS_BUNDLE_ID"
+  [[ "$platform" != com.apple.platform.watchos ]] || bundle="$WATCH_BUNDLE_ID"
+  /usr/bin/python3 -B - "$DEVICES_JSON" "$platform" "$label" "$requested" \
+      "$SCRIPT_DIR/lib" "$bundle" "$EXISTING_INSTALL_TEAM_ID" "$EXISTING_INSTALL_REQUIRED" <<'PY'
 import json
 import sys
 
-path, platform, label, requested = sys.argv[1:]
+path, platform, label, requested, lib, bundle, team, upgrade = sys.argv[1:]
+sys.path.insert(0, lib)
+from mobile_upgrade import narrow_upgrade_candidates, local_profiles
 try:
     with open(path, encoding="utf-8") as handle:
         devices = json.load(handle)
@@ -615,6 +708,10 @@ if requested:
         raise SystemExit(3)
 else:
     matches = [item for item in matches if item.get("available") is True]
+    if len(matches) > 1 and upgrade == "YES":
+        matches = narrow_upgrade_candidates(matches, local_profiles(), team, bundle)
+        if len(matches) == 1:
+            print(f"已通过原签名的设备记录匹配唯一的 {label}。", file=sys.stderr)
 
 if len(matches) != 1:
     if not matches:
@@ -623,13 +720,12 @@ if len(matches) != 1:
             file=sys.stderr,
         )
     else:
-        summary = ", ".join(item.get("name", "未命名") for item in matches)
         env_name = (
             "WRIST_IPHONE_UDID"
             if platform.endswith("iphoneos")
             else "WRIST_WATCH_UDID"
         )
-        print(f"发现多个可用 {label}：{summary}", file=sys.stderr)
+        print(f"发现 {len(matches)} 台可用的 {label}，无法确认唯一设备。", file=sys.stderr)
         print(
             f"为避免装错设备，请只对本次运行设置 {env_name}=目标UDID。",
             file=sys.stderr,
@@ -642,7 +738,7 @@ if item.get("available") is not True:
     raise SystemExit(5)
 
 print(
-    f"已选择 {label}：{item.get('name', '未命名')}，系统 "
+    f"已选择 {label}，系统 "
     f"{item.get('operatingSystemVersion', '未知')}",
     file=sys.stderr,
 )
@@ -691,25 +787,44 @@ raise SystemExit(1)
 PY
 }
 
+# A dormant wireless Watch can take longer than the first CoreDevice request.
+# Never reuse its partial output or retry any installation here.
+read_device_details() {
+  local udid="$1" details="$2" label="$3" attempt
+  for attempt in 1 2; do
+    /bin/rm -f -- "$details" || return 1
+    if /usr/bin/xcrun devicectl device info details \
+        --device "$udid" --timeout 30 --quiet --json-output "$details"; then
+      return 0
+    fi
+    if (( attempt == 1 )); then
+      print -u2 -- "$label 暂未回应，正在重新读取同一设备的状态。"
+    fi
+  done
+  return 1
+}
+
 preflight_device() {
   local udid="$1"
   local label="$2"
   local slug="$3"
   local details="$TEMP_ROOT/details-${slug}.json"
 
-  if ! /usr/bin/xcrun devicectl device info details \
-      --device "$udid" \
-      --timeout 30 \
-      --quiet \
-      --json-output "$details"; then
+  if ! read_device_details "$udid" "$details" "$label"; then
     die "$label 无法建立开发连接；请保持蓝牙/Wi-Fi 或 USB 连接。"
   fi
 
-  if ! /usr/bin/python3 - "$details" "$label" <<'PY'
+  # A sleeping paired Watch may return a successful but disconnected snapshot.
+  if [[ "$(/usr/bin/plutil -extract result.deviceProperties.ddiServicesAvailable raw "$details" 2>/dev/null || true)" == false ]]; then
+    /usr/bin/xcrun devicectl device info ddiServices --device "$udid" --timeout 30 --quiet \
+      --json-output "$TEMP_ROOT/prepare-$slug.json" >/dev/null 2>&1 || true
+    read_device_details "$udid" "$details" "$label" || die "$label 的开发连接中断，请唤醒设备后重试。"
+  fi
+  if ! /usr/bin/python3 - "$details" "$label" "$udid" <<'PY'
 import json
 import sys
 
-path, label = sys.argv[1:]
+path, label, expected_device = sys.argv[1:]
 with open(path, encoding="utf-8") as handle:
     document = json.load(handle)
 
@@ -718,6 +833,9 @@ if document.get("info", {}).get("outcome") != "success":
     raise SystemExit(2)
 
 result = document.get("result", {})
+if result.get("identifier") != expected_device:
+    print(f"{label} 的设备身份发生变化，已停止安装。", file=sys.stderr)
+    raise SystemExit(6)
 legacy_device = result.get("deviceProperties", {})
 legacy_connection = result.get("connectionProperties", {})
 properties = result.get("properties", {})
@@ -795,18 +913,24 @@ if document.get("info", {}).get("outcome") != "success":
     raise SystemExit(2)
 
 result = document.get("result", {})
-if result.get("passcodeRequired") is True:
+if result.get("passcodeRequired") is True and result.get("unlockedSinceBoot") is True:
     print("locked")
-elif result.get("unlockedSinceBoot") is False:
-    print("not-unlocked-since-boot")
-else:
+elif result.get("passcodeRequired") is False and result.get("unlockedSinceBoot") is True:
     print("ready")
+else:
+    raise SystemExit(3)
 PY
   )"; then
     die "无法解析 $label 的锁定状态。"
   fi
 
   if [[ "$lock_status" != ready ]]; then
+    if [[ "$lock_status" == locked && "$RENEW_ONLY" == 1 && "$EXISTING_INSTALL_REQUIRED" == YES ]]; then
+      # CoreDevice can allow a same-identity update after the first unlock.
+      # Require every inventory and signing check. Never launch a locked device.
+      print -u2 -- "$label 已锁屏。只在系统允许读取原安装和签名时原位续签，锁屏时跳过启动。"
+      return 0
+    fi
     if (( DRY_RUN )); then
       die "只读检查无法在 $label 锁定时可靠读取已安装 App；请解锁并保持屏幕唤醒后重试。"
     else
@@ -896,16 +1020,18 @@ build_target() {
   local destination="$2"
   local label="$3"
 
+  local registration=()
+  if (( !RENEW_ONLY )); then registration=(-allowProvisioningDeviceRegistration); fi
   print -- "正在构建并自动签名 $label…"
   if ! /usr/bin/xcodebuild \
       -project "$PROJECT" \
       -scheme "$scheme" \
-      -configuration Debug \
+      -configuration Release \
       -destination "$destination" \
       -destination-timeout 120 \
       -derivedDataPath "$DERIVED_DATA" \
       -allowProvisioningUpdates \
-      -allowProvisioningDeviceRegistration \
+      "${registration[@]}" \
       WRISTREMOTE_BUNDLE_PREFIX="$BUNDLE_PREFIX" \
       WRISTREMOTE_IOS_BUNDLE_IDENTIFIER="$IOS_BUNDLE_ID" \
       WRISTREMOTE_WATCH_BUNDLE_IDENTIFIER="$WATCH_BUNDLE_ID" \
@@ -963,7 +1089,7 @@ if udid not in profile.get("ProvisionedDevices", []):
     raise SystemExit(3)
 
 application_id = profile.get("Entitlements", {}).get("application-identifier", "")
-if application_id not in (f"{team}.{bundle_id}", f"{team}.*"):
+if application_id != f"{team}.{bundle_id}":
     print(f"{label} 描述文件的 application-identifier 不匹配。", file=sys.stderr)
     raise SystemExit(4)
 
@@ -979,7 +1105,7 @@ if expires <= datetime.datetime.now(datetime.timezone.utc):
     raise SystemExit(6)
 
 print(
-    f"{label} 签名有效至 {expires.astimezone(datetime.timezone.utc).isoformat(timespec='minutes')}",
+    f"{label} 签名有效至 {expires.astimezone().isoformat(timespec='seconds')}",
     file=sys.stderr,
 )
 PY
@@ -989,14 +1115,20 @@ assert_devicectl_success() {
   local json_path="$1"
   local label="$2"
 
-  /usr/bin/python3 - "$json_path" "$label" <<'PY'
+  /usr/bin/python3 -B - "$json_path" "$label" "$SCRIPT_DIR/lib" "${3:-}" "${4:-}" <<'PY'
 import json
 import sys
 
-path, label = sys.argv[1:]
+path, label, library, device, bundle = sys.argv[1:]
+sys.path.insert(0, library)
+from mobile_upgrade import install_receipt_matches
 with open(path, encoding="utf-8") as handle:
     document = json.load(handle)
-if document.get("info", {}).get("outcome") != "success":
+if device or bundle:
+    if not install_receipt_matches(document, device, bundle):
+        print(f"{label} 未收到所选设备和应用的唯一安装回执。", file=sys.stderr)
+        raise SystemExit(3)
+elif document.get("info", {}).get("outcome") != "success":
     print(f"{label} 的 devicectl 结果不是 success。", file=sys.stderr)
     raise SystemExit(2)
 PY
@@ -1018,25 +1150,24 @@ install_and_verify() {
       --timeout 120 \
       --quiet \
       --json-output "$install_json"; then
-    die "$label 安装失败。请解锁对应设备、保持屏幕唤醒和连接，然后重新运行。"
+    die "$label 安装未确认。请恢复连接后先运行只读检查，勿重复提交安装。"
   fi
-  assert_devicectl_success "$install_json" "$label 安装" \
-    || die "$label 安装结果校验失败。"
+  assert_devicectl_success "$install_json" "$label 安装" "$udid" "$bundle_id" \
+    || die "$label 已提交安装，暂时无法确认结果。请先运行只读检查，勿重复安装。"
 
-  if ! /usr/bin/xcrun devicectl device info apps \
-      --device "$udid" \
-      --bundle-id "$bundle_id" \
-      --timeout 30 \
-      --quiet \
-      --json-output "$apps_json"; then
-    die "$label 安装后无法查询 App 列表。"
-  fi
+  read_device_inventory "$udid" "$apps_json" \
+    || die "$label 已提交安装，暂时无法核实结果。请保持连接并重新检查。"
+  classify_with_inventory_recheck "$udid" "$apps_json" "$bundle_id" "$label" YES "" > /dev/null \
+    || die "$label 安装后身份不唯一或不可用。"
 
-  /usr/bin/python3 - "$apps_json" "$bundle_id" "$label" <<'PY'
+  if ! /usr/bin/python3 -B - "$apps_json" "$bundle_id" "$label" "$app/Info.plist" "$SCRIPT_DIR/lib" <<'PY'
 import json
+import plistlib
 import sys
 
-path, bundle_id, label = sys.argv[1:]
+path, bundle_id, label, built_plist, lib = sys.argv[1:]
+sys.path.insert(0, lib)
+from mobile_upgrade import installed_version_matches
 with open(path, encoding="utf-8") as handle:
     document = json.load(handle)
 
@@ -1045,10 +1176,16 @@ if document.get("info", {}).get("outcome") != "success":
     raise SystemExit(2)
 
 apps = document.get("result", {}).get("apps", [])
-if not any(app.get("bundleIdentifier") == bundle_id for app in apps):
-    print(f"{label} 未出现在设备已安装 App 列表中。", file=sys.stderr)
+with open(built_plist, "rb") as handle:
+    info = plistlib.load(handle)
+if not installed_version_matches(apps, bundle_id, info):
+    print(f"{label} 回读名称、版本或构建号与本次签名包不一致。", file=sys.stderr)
     raise SystemExit(3)
+print(f"{label} 已核实为智表 {info['CFBundleShortVersionString']} ({info['CFBundleVersion']})。")
 PY
+  then
+    die "$label 未通过版本核验，已停止后续安装和启动。"
+  fi
 }
 
 launch_app() {
@@ -1058,15 +1195,30 @@ launch_app() {
   local slug="$4"
   local launch_json="$TEMP_ROOT/launch-${slug}.json"
 
+  if (( RENEW_ONLY )); then
+    local launch_lock="$TEMP_ROOT/launch-lock-$slug.json"
+    if ! /usr/bin/xcrun devicectl device info lockState --device "$udid" --timeout 20 --quiet \
+        --json-output "$launch_lock" \
+      || [[ "$(/usr/bin/plutil -extract info.outcome raw "$launch_lock" 2>/dev/null || true)" != success ]] \
+      || [[ "$(/usr/bin/plutil -extract result.passcodeRequired raw "$launch_lock" 2>/dev/null || true)" != false ]]; then
+      print -- "$label 已完成安装校验，稍后请解锁并从设备上打开「智表」。"
+      DEFERRED_LAUNCH=1
+      return 0
+    fi
+  fi
   print -- "正在启动 $label…"
   if ! /usr/bin/xcrun devicectl device process launch \
       --device "$udid" \
-      --terminate-existing \
-      "$bundle_id" \
       --timeout 60 \
       --quiet \
-      --json-output "$launch_json"; then
-    die "$label 已安装，但自动启动失败。请解锁对应设备后重新运行。"
+      --json-output "$launch_json" \
+      "$bundle_id"; then
+    if (( RENEW_ONLY )); then
+      print -u2 -- "$label 已核实安装版本，自动启动未完成。请稍后从设备上打开「智表」。"
+      DEFERRED_LAUNCH=1
+      return 0
+    fi
+    die "$label 已安装，但自动启动失败。请解锁后从设备上打开「智表」。"
   fi
   assert_devicectl_success "$launch_json" "$label 启动" \
     || die "$label 启动结果校验失败。"
@@ -1127,11 +1279,13 @@ resolve_bundle_identifiers
 [[ "$BUNDLE_PREFIX" =~ '^[A-Za-z][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+$' ]] \
   || die 'WRISTREMOTE_BUNDLE_PREFIX 必须是反向域名格式，例如 org.example.wristremote。'
 validate_mobile_bundle_identifiers
+if (( RENEW_ONLY )); then
+  [[ "$EXISTING_INSTALL_REQUIRED" == YES && "$ALLOW_WATCH_FIRST_INSTALL" == 0 ]] \
+    || die '续签只允许在已登记原签名的 iPhone 和 Apple Watch 上原位升级。'
+fi
 readonly BUNDLE_PREFIX IOS_BUNDLE_ID WATCH_BUNDLE_ID EXISTING_INSTALL_REQUIRED EXISTING_INSTALL_TEAM_ID
 
 cd "$APP_DIR"
-xcodegen generate --spec project.yml >/dev/null
-[[ -d "$PROJECT" ]] || die "无法生成 Xcode 工程：$PROJECT"
 
 if ! DEVELOPER_DIR="$(choose_developer_dir)"; then
   die '无法选择可用 Xcode。'
@@ -1280,13 +1434,16 @@ verify_mobile_signing_continuity
 if (( DRY_RUN )); then
   verify_mobile_install_targets
   print -- '只读检查通过：未构建、未注册设备、未签名、未安装、未启动。'
-  print -- '实际执行顺序：Watch 构建 → iPhone 构建 → 三包校验 → Watch 安装 → iPhone 安装 → 两端启动。'
+  print -- '实际执行顺序：Watch 构建 → iPhone 构建 → 三包校验 → Watch 安装 → iPhone 安装 → 核实版本和启动状态。'
   exit 0
 fi
 
+xcodegen generate --spec project.yml >/dev/null
+[[ -d "$PROJECT" ]] || die "无法生成 Xcode 工程：$PROJECT"
+
 readonly DERIVED_DATA="$TEMP_ROOT/DerivedData"
-readonly WATCH_APP="$DERIVED_DATA/Build/Products/Debug-watchos/WristRemoteWatchApp.app"
-readonly IPHONE_APP="$DERIVED_DATA/Build/Products/Debug-iphoneos/WristRemote.app"
+readonly WATCH_APP="$DERIVED_DATA/Build/Products/Release-watchos/WristRemoteWatchApp.app"
+readonly IPHONE_APP="$DERIVED_DATA/Build/Products/Release-iphoneos/WristRemote.app"
 readonly EMBEDDED_WATCH_APP="$IPHONE_APP/Watch/WristRemoteWatchApp.app"
 
 # 首次签名必须先按 Watch 自身 UDID 建立包含手表的开发描述文件。
@@ -1320,6 +1477,37 @@ verify_profile \
   'iPhone 包内嵌 Apple Watch App' \
   watch-embedded
 
+/usr/bin/python3 -B - "$SCRIPT_DIR/lib" "$IPHONE_APP" "$WATCH_APP" "$EMBEDDED_WATCH_APP" \
+    "$IOS_BUNDLE_ID" "$WATCH_BUNDLE_ID" "$TEAM_ID" <<'PY'
+from pathlib import Path
+import filecmp
+import plistlib
+import subprocess
+import sys
+sys.path.insert(0, sys.argv[1])
+from mobile_upgrade import matched_product_metadata
+phone, watch, companion = map(Path, sys.argv[2:5])
+phone_id, watch_id, team = sys.argv[5:]
+items = [phone, watch, companion]
+info = [plistlib.loads((p / "Info.plist").read_bytes()) for p in items]
+if not matched_product_metadata(info, phone_id, watch_id):
+    raise SystemExit("三个安装包的名称、版本或手表伴侣关系不一致，已停止安装。")
+for path, expected in zip(items, (phone_id, watch_id, watch_id)):
+    data = subprocess.run(
+        ["/usr/bin/codesign", "-d", "--entitlements", "-", "--xml", str(path)],
+        capture_output=True, check=True,
+    ).stdout
+    ent = plistlib.loads(data)
+    if (ent.get("application-identifier") != f"{team}.{expected}"
+            or ent.get("com.apple.developer.team-identifier") != team):
+        raise SystemExit("实际程序签名与开发描述文件不一致，已停止安装。")
+    if list(path.glob("PlugIns/*.xctest")):
+        raise SystemExit("包内含测试组件，已停止安装。")
+if not filecmp.cmp(watch / info[1]["CFBundleExecutable"], companion / info[2]["CFBundleExecutable"], shallow=False):
+    raise SystemExit("手表独立包和手机内嵌包的程序不一致，已停止安装。")
+print("已核对手机、手表和手机内嵌手表包的名称、签名、版本及伴侣关系。")
+PY
+
 # This is the final pre-install identity gate. Re-read both devices after the
 # potentially long signing build so a disconnect or app-identity change fails
 # closed instead of creating a second installation.
@@ -1345,5 +1533,10 @@ install_and_verify \
 launch_app "$IPHONE_UDID" "$IOS_BUNDLE_ID" 'iPhone 伴侣 App' iphone
 launch_app "$WATCH_UDID" "$WATCH_BUNDLE_ID" 'Apple Watch App' watch
 
-print -- '完成：iPhone 与 Apple Watch 已重新签名、安装并启动。'
-print -- 'Wrist Remote 使用独立 Bundle ID、协议与存储，不读取或修改其他遥控器配置。'
+if (( DEFERRED_LAUNCH )); then
+  print -- '智表已安装并核实版本。未能自动启动的设备需手动打开。'
+else
+  print -- '智表已在 iPhone 和 Apple Watch 上安装并启动。'
+fi
+print -- '有效期以上面的签名时间为准。Apple 可能复用仍有效的描述文件，日期未变时请在临近到期或到期后再次运行。'
+print -- '智表使用独立 Bundle ID、协议与存储，不读取或修改其他遥控器配置。'

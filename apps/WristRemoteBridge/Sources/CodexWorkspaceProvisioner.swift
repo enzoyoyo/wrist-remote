@@ -638,7 +638,17 @@ private enum BoundedProcessRunner {
         group: DispatchGroup
     ) {
         group.enter()
-        DispatchQueue.global(qos: .utility).async {
+        // Never make the calling thread wait for a lower-priority pipe reader.
+        // Inherit its QoS while the child is producing bounded output.
+        let priority: DispatchQoS.QoSClass
+        switch Thread.current.qualityOfService {
+        case .userInteractive: priority = .userInteractive
+        case .userInitiated: priority = .userInitiated
+        case .utility: priority = .utility
+        case .background: priority = .background
+        default: priority = .default
+        }
+        DispatchQueue.global(qos: priority).async {
             defer { group.leave() }
             while true {
                 let chunk = handle.readData(ofLength: 8 * 1_024)

@@ -115,7 +115,7 @@ The repository contains no real route or account ID. If your fork adds a Cloudfl
 The current provisioning tool reuses Keychain credentials under the same Bundle prefix. Re-deploying is not key rotation.
 
 - Emergency revocation: disable/delete the Worker, or replace the allowed-room secret with a new random value. The old room becomes unreachable immediately.
-- Full reprovisioning: quit the apps, use Keychain Access to remove the Wrist Remote relay credential for that Bundle prefix, then deploy and reinstall all endpoints. This is irreversible; preserve action mappings first.
+- Full reprovisioning: quit the apps, use Keychain Access to remove the 智表 relay credential for that Bundle prefix, then deploy and reinstall all endpoints. This is irreversible; preserve action mappings first.
 - Complete deletion: delete the Worker, Worker secrets, Durable Object namespace, and matching Keychain/app data from the Apple devices and Mac.
 
 Never send room IDs, tokens, E2E keys, or provisioning content through public issues, logs, or screenshots.

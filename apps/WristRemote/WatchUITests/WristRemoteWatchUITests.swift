@@ -6,14 +6,19 @@ final class WristRemoteWatchUITests: XCTestCase {
 
     override func setUpWithError() throws {
         continueAfterFailure = false
-        addUIInterruptionMonitor(withDescription: "首次系统权限") { alert in
-            for label in ["允许", "Allow"] where alert.buttons[label].exists {
-                alert.buttons[label].tap()
-                return true
-            }
-            return false
-        }
         app = XCUIApplication()
+        let offlineTests = ["testCodexAndAllRemotePagesRemainReachable",
+                            "testCodexConversationDestinationIsExplicitlySelectable",
+                            "testConversationPickerAlwaysHasAnAppOwnedEscapePath",
+                            "testExplicitPagePickerNeverStartsFromARemoteButton",
+                            "testPopulatedLongTitleLayoutKeepsVoiceAndRepeatedCloseReachable",
+                            "testLargeTypeKeepsVoiceAndPickerEscapeReachable",
+                            "testSelectedDestinationKeepsItsFullReadableIdentity",
+                            "testVoiceFailureIsVisibleInlineAndInAccessibleStatus",
+                            "testBlankTaskIsSeparateFromProjectTaskAndCancelIsSafe"]
+        if offlineTests.contains(where: { name.contains($0) }) {
+            app.launchArguments = ["--presentation-fixture", "--empty-catalog-fixture"]
+        }
         app.launch()
         openCodexFromControlCenter()
     }
@@ -87,6 +92,16 @@ final class WristRemoteWatchUITests: XCTestCase {
         // control without requiring a unique proxy count.
         let close = app.buttons.matching(identifier: "codex-conversation-picker-close").firstMatch
         XCTAssertTrue(close.waitForExistence(timeout: 5), "会话选择页缺少 App 自有关闭入口")
+        let refresh = app.buttons.matching(identifier: "刷新会话").firstMatch
+        XCTAssertTrue(refresh.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        let controls = XCTAttachment(screenshot: app.screenshot())
+        controls.name = "watch-conversation-controls"
+        controls.lifetime = .keepAlways
+        add(controls)
+        assertToolbarGlyphIsVisible(close)
+        assertToolbarGlyphIsVisible(refresh)
+        refresh.tap()
+        XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5))
         close.tap()
 
         XCTAssertTrue(destination.waitForExistence(timeout: 5), "关闭会话选择后没有返回 Codex 首屏")

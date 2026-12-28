@@ -3,7 +3,7 @@ import XCTest
 @testable import WristRemoteBridge
 
 final class CodexWorkspaceProvisionerTests: XCTestCase {
-    private let requestID = UUID(uuidString: "7D54B7C6-B35C-42FB-9E4C-90A22CAFD94D")!
+    private let requestID = UUID()
 
     func testBlankTasksHaveDistinctEmptyPrivateDirectoriesAndNoGitHistory() throws {
         let fixture = try WorkspaceFixture()

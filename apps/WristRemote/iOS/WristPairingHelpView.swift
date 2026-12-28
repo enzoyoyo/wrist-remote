@@ -4,43 +4,64 @@ struct WristPairingHelpView: View {
     @ObservedObject var connection: WristBridgeConnection
     @Environment(\.dismiss) private var dismiss
     @State private var link = ""
-    @State private var didImport = false
     @State private var inputError: String?
     @FocusState private var isLinkFocused: Bool
 
     var body: some View {
         Form {
-            Section("扫码连接") {
-                Text("在 Mac 的腕上遥控桥中点“连接 iPhone”，用 iPhone 系统相机扫描二维码，再打开 Wrist Remote。")
-                Text("iPhone 与 Mac 需连接同一局域网，或同一 Tailscale 私有网络。首次连接仍需核对两端六位确认码。")
-                    .font(.footnote).foregroundStyle(.secondary)
+            Section {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Image(systemName: "desktopcomputer").foregroundStyle(.tint).accessibilityHidden(true)
+                    Text("点 Mac 菜单栏的「智表」图标，选「配对 iPhone 或 iPad…」。")
+                        .accessibilityIdentifier("pairing-mac-menu")
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Image(systemName: "qrcode.viewfinder").foregroundStyle(.tint).accessibilityHidden(true)
+                    Text("用系统相机扫码，打开「智表」。确认两端的六位数字一致后再允许连接。")
+                }
+            } header: {
+                Text("扫码连接")
+            } footer: {
+                Text("请连接同一局域网。已配对的设备通常会自动重连。")
             }
             Section {
-                TextField("wristremote://pair?…", text: $link, axis: .vertical)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .focused($isLinkFocused)
-                    .accessibilityIdentifier("pairing-link-input")
-                Button("从链接连接") {
-                    isLinkFocused = false
-                    inputError = nil
-                    if let url = URL(string: link.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                        didImport = connection.importPairingLink(url)
-                        if didImport { dismiss() }
-                    } else {
-                        didImport = false
-                        inputError = WristPairingLinkError.invalidLink.localizedDescription
+                HStack(spacing: 4) {
+                    TextField("wristremote://pair?…", text: $link)
+                        .textContentType(.URL)
+                        .submitLabel(.go)
+                        .onSubmit(connect)
+                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44)
+                        .accessibilityLabel("配对链接")
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($isLinkFocused)
+                        .accessibilityIdentifier("pairing-link-input")
+                    if !link.isEmpty {
+                        Button {
+                            link = ""
+                            isLinkFocused = true
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清空配对链接")
+                        .accessibilityIdentifier("pairing-link-clear")
                     }
                 }
-                .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .accessibilityIdentifier("pairing-link-connect")
-                if let error = inputError ?? connection.pairingLinkError {
-                    Text(error).font(.footnote).foregroundStyle(.secondary)
-                }
-                if didImport {
-                    Text("链接已验证，正在连接。返回首页核对两端确认码。")
-                        .font(.footnote).foregroundStyle(.secondary)
+                Button("从链接连接", action: connect)
+                    .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("pairing-link-connect")
+                if let error = inputError {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .foregroundStyle(.red).accessibilityHidden(true)
+                        Text(error).accessibilityIdentifier("link-validation-error")
+                    }
+                    .font(.callout)
                 }
             } header: {
                 Text("也可粘贴 Mac 的配对链接")
@@ -48,15 +69,33 @@ struct WristPairingHelpView: View {
                 Text("链接只包含 Mac 私有地址和公开身份，不含密码或密钥。未通过身份验证前不会传递遥控配置。")
             }
         }
-        .navigationTitle("连接 iPhone")
+        .navigationTitle("连接 Mac")
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
         .toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button("完成") { isLinkFocused = false }
+            if isLinkFocused {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { isLinkFocused = false }
+                        .accessibilityIdentifier("pairing-end-editing")
+                }
             }
         }
-        .onChange(of: link) { _, _ in didImport = false }
+        .onChange(of: link) { _, _ in inputError = nil }
+    }
+
+    private func connect() {
+        let value = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return }
+        isLinkFocused = false
+        let invalid = WristPairingLinkError.invalidLink.localizedDescription
+        guard value.utf8.count <= 4096, let url = URL(string: value) else {
+            inputError = invalid
+            return
+        }
+        if connection.importPairingLink(url) {
+            dismiss()
+        } else {
+            inputError = connection.pairingLinkError ?? invalid
+        }
     }
 }

@@ -92,7 +92,7 @@ final class WatchActionProfileStoreTests: XCTestCase {
         store.setAction(.playPause, for: .menu, trigger: .doubleClick)
         XCTAssertEqual(store.revision, initialRevision + 1)
 
-        store.setAction(.customShortcut, for: .tv, trigger: .longPress)
+        store.setAction(.customShortcut, for: .tv, trigger: .longPress, shortcut: WatchShortcutKeyOption.returnKey.shortcut)
         let shortcutRevision = store.revision
         store.setShortcut(
             WatchShortcutWire(
@@ -137,6 +137,27 @@ final class WatchActionProfileStoreTests: XCTestCase {
         )
         XCTAssertNotNil(localDefaults.data(forKey: WatchActionProfileStore.storageKey))
         XCTAssertTrue(WatchActionProfileStore.storageKey.hasPrefix("WristRemote."))
+    }
+
+    func testShortcutKeySearchDistinguishesLettersAndDigitsFromNamesAndFunctions() {
+        let options = WatchShortcutKeyOption.all
+        let keys: (String) -> [String] = { WatchShortcutKeyOption.matching(options, search: $0).map(\.label) }
+        XCTAssertEqual(Set(options.map(\.keyCode)).count, options.count)
+        XCTAssertEqual(WatchShortcutKeyOption.matching(options, search: " \n"), options)
+        XCTAssertEqual(keys("a"), ["A"])
+        XCTAssertEqual(keys("１"), ["1"])
+        XCTAssertEqual(keys(" f12 "), ["F12"])
+        XCTAssertEqual(keys("F13"), [])
+        XCTAssertEqual(keys("Enter"), ["Return"])
+        XCTAssertEqual(keys("回车"), ["Return"])
+        XCTAssertEqual(keys("空格"), ["Space"])
+        XCTAssertEqual(keys("退格"), ["⌫"])
+        XCTAssertEqual(keys("删除"), ["⌫", "⌦"])
+        XCTAssertEqual(keys("LEFT"), ["←"])
+        XCTAssertEqual(keys("方向键"), ["←", "→", "↓", "↑"])
+        XCTAssertEqual(keys("上箭头"), ["↑"])
+        XCTAssertEqual(keys("→"), ["→"])
+        XCTAssertEqual(WatchShortcutKeyOption.matching([.init(keyCode: 135, label: "Intl")], search: "intl").first?.keyCode, 135)
     }
 
     func testOnlyBridgeSupportedActionsAppearInExactlyOneSelectionCategory() {
@@ -470,7 +491,7 @@ final class WatchActionProfileStoreTests: XCTestCase {
 
     func testIndependentTitlesUseShortcutAndCustomApplicationNames() throws {
         let store = makeStore()
-        store.setAction(.customShortcut, for: .menu, trigger: .singleClick)
+        store.setAction(.customShortcut, for: .menu, trigger: .singleClick, shortcut: WatchShortcutKeyOption.returnKey.shortcut)
         store.setShortcut(
             WatchShortcutWire(
                 keyCode: 1,
@@ -487,12 +508,108 @@ final class WatchActionProfileStoreTests: XCTestCase {
             .openCustomApplication,
             for: .tv,
             trigger: .singleClick,
-            defaultApplicationProfileID: profileID
+            applicationProfileID: profileID
         )
         XCTAssertEqual(
             store.title(for: .tv, applicationTitles: [profileID: "Example App"]),
             "Example App"
         )
+    }
+
+    func testOnlyFullySpecifiedCustomBindingsCommitOneRevision() {
+        let store = makeStore()
+        let original = store.profile
+        store.reset()
+        store.setAction(.customShortcut, for: .power, trigger: .singleClick)
+        store.setAction(.openCustomApplication, for: .power, trigger: .singleClick)
+        store.setAction(.openCustomApplication, for: .power, trigger: .singleClick, applicationProfileID: "invalid")
+        XCTAssertEqual(store.profile, original)
+
+        let id = UUID().uuidString
+        for value in [id, id.lowercased()] {
+            store.setAction(.openCustomApplication, for: .power, trigger: .singleClick, applicationProfileID: value)
+        }
+        XCTAssertEqual(store.revision, original.revision + 1)
+        XCTAssertEqual(store.binding(for: .power, trigger: .singleClick).applicationProfileID, id)
+        let shortcut = WatchShortcutWire(keyCode: 48, modifierFlagsRawValue: 1 << 20, keyLabel: "Tab")
+        store.setAction(.customShortcut, for: .power, trigger: .singleClick, shortcut: shortcut)
+        XCTAssertEqual(store.revision, original.revision + 2)
+        XCTAssertEqual(store.binding(for: .power, trigger: .singleClick).shortcut, shortcut)
+        XCTAssertNil(store.binding(for: .power, trigger: .singleClick).applicationProfileID)
+    }
+
+    func testButtonTitleFallsBackToTheFirstUsableGestureAcrossRoutes() {
+        let store = makeStore()
+        store.setAction(.disabled, for: .power, trigger: .singleClick)
+        XCTAssertEqual(store.title(for: .power, applicationTitles: [:]), "未设置")
+        store.setAction(.arrowLeft, for: .power, trigger: .longPress)
+        XCTAssertEqual(store.title(for: .power, applicationTitles: [:]), "长按 · 左箭头")
+        store.setAction(.arrowRight, for: .power, trigger: .doubleClick)
+        XCTAssertEqual(store.title(for: .power, applicationTitles: [:]), "双击 · 右箭头")
+        store.setAction(.arrowDown, for: .power, trigger: .singleClick)
+        XCTAssertEqual(store.title(for: .power, applicationTitles: [:]), "下箭头")
+    }
+
+    func testFavoritesAndFeedbackPersistAndResetIndependentlyOfButtonMappings() throws {
+        let domain = "WristRemote.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let settings = WatchLayoutSettings(defaults: defaults)
+        let store = WatchActionProfileStore(defaults: defaults)
+        let baseline = store.profile
+        XCTAssertTrue(store.phoneFeedbackEnabled)
+        store.phoneFeedbackEnabled = false
+        settings.setFavorite(.home, at: 0)
+        settings.setFavorite(.menu, at: 20)
+        let swapped: [WatchRemoteCommand] = [.home, .back, .volumeUp, .volumeDown]
+        XCTAssertEqual(WatchLayoutSettings(defaults: defaults).favorites, swapped)
+        XCTAssertFalse(WatchActionProfileStore(defaults: defaults).phoneFeedbackEnabled)
+        XCTAssertEqual(store.profile, baseline)
+
+        store.setAction(.commandPaste, for: .home, trigger: .doubleClick)
+        let edited = store.profile
+        settings.reset()
+        XCTAssertEqual(WatchLayoutSettings(defaults: defaults).favorites, WatchRemoteCommand.defaultFavorites)
+        XCTAssertEqual(store.profile, edited)
+        settings.setFavorite(.home, at: 0)
+        store.reset()
+        let restored = WatchActionProfileStore(defaults: defaults)
+        XCTAssertEqual(restored.profile.bindings, baseline.bindings)
+        XCTAssertEqual(restored.revision, edited.revision + 1)
+        XCTAssertFalse(restored.phoneFeedbackEnabled)
+        XCTAssertEqual(WatchLayoutSettings(defaults: defaults).favorites, swapped)
+    }
+
+    #if DEBUG
+    func testRetryResendsOnlyProfileAndNeverMarksRejectedButtonsReady() {
+        let store = makeStore()
+        let connection = WristBridgeConnection(networkingEnabled: false)
+        XCTAssertFalse(connection.retryProfileSync(store.profile))
+        connection.installRemoteFixture(revision: store.revision, rejectNextProfile: true)
+        let old = store.revision
+        store.setAction(.arrowDown, for: .power, trigger: .longPress)
+        XCTAssertTrue(connection.syncWatchActionProfile(store.profile))
+        XCTAssertFalse(connection.isPhoneRemoteReady(revision: store.revision))
+        XCTAssertFalse(connection.isPhoneRemoteReady(revision: old))
+        XCTAssertTrue(connection.canRetryProfileSync)
+        XCTAssertTrue(connection.retryProfileSync(store.profile))
+        XCTAssertTrue(connection.isPhoneRemoteReady(revision: store.revision))
+        XCTAssertNil(connection.watchActionProfileError)
+        XCTAssertFalse(connection.canRetryProfileSync)
+        XCTAssertFalse(connection.retryProfileSync(store.profile))
+    }
+    #endif
+
+    func testMissingAppsPointToTheExactButtonAndGestureUntilReassigned() {
+        let store = makeStore()
+        let id = UUID().uuidString
+        store.setAction(.openCustomApplication, for: .menu, trigger: .doubleClick, applicationProfileID: id)
+        XCTAssertNil(store.firstUnavailableApp(in: [id: "Slides"]))
+        let missing = store.firstUnavailableApp(in: [:])
+        XCTAssertEqual(missing?.command, .menu)
+        XCTAssertEqual(missing?.trigger, .doubleClick)
+        store.setAction(.disabled, for: .menu, trigger: .doubleClick)
+        XCTAssertNil(store.firstUnavailableApp(in: [:]))
     }
 
     private func makeStore() -> WatchActionProfileStore {

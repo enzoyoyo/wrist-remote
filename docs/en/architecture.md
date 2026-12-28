@@ -2,7 +2,7 @@
 
 [简体中文](../zh-CN/architecture.md)
 
-Wrist Remote separates interaction, configuration, and action execution. The checked-in personal build is private-only: LAN is preferred, Tailscale is an optional private candidate, and the public relay is disabled by both build metadata and endpoint configuration.
+智表 separates interaction, configuration, and action execution. The checked-in personal build is private-only: LAN is preferred, Tailscale is an optional private candidate, and the public relay is disabled by both build metadata and endpoint configuration.
 
 ## Data flow
 
@@ -17,6 +17,15 @@ Codex voice: Mac Bridge → Codex online transcription → text → local app-se
 ```
 
 The Mac does not expose a public inbound port. The private-only build also refuses public relay provisioning or requests. Tailscale Funnel, router port forwarding, public proxies, and public wildcard listeners are outside the supported architecture.
+
+## Device state, actions and receipts in 0.8
+
+- On Mac, `BridgeDashboard` derives the next step from listener state, device identity, pairing requests and permissions. The phone and Watch require separate approvals. The confirmation sheet only acts on the current request. The QR code uses the shared `WristPairingLink` for the phone endpoint and contains no private key.
+- The phone checks control targets through `WristControlTargetProbe`. Each request has its own ID and timeout. Disconnecting or starting another query invalidates earlier replies. A Watch gesture retains its original target and route.
+- `WristControlPipeline` keeps clicks ordered and combines adjacent motion or scroll events. A `WristButtonCommit` carries a request ID, profile revision and gesture. The receiver rejects stale and repeated commits. Older clients can use the supported legacy path.
+- The phone serializes profile updates. If an older revision times out, the latest edit is sent with its own retry budget. After one automatic retry, manual sync sends only settings. The Mac keeps the current mapping active when unrelated apps change. Removing a bound app invalidates the profile, and the phone identifies the affected button and gesture.
+- App and keyboard shortcut edits remain local drafts until saved. All routes prefer single-tap labels, then explicitly identify double taps or holds when single tap has no binding. Reading receipts include the current page and page count. A late reply cannot replace a newer session.
+- `WatchVoiceTransport` separates microphone capture from phone communication. The test fixture uses synthetic audio to cover packet delivery, final acknowledgments, disconnects and retries without contacting a real Mac. Physical audio quality still requires a device check.
 
 ## Responsibilities
 
@@ -79,7 +88,9 @@ Codex recording requires an exact existing target and a short-lived Mac lease. S
 
 ## Interaction and cancellation ownership
 
-The Watch home owns destination selection and original-audio capture. The remote deck is a separate navigation destination; opening a picker never opens a text field. The iPhone separates routine reconnection from explicit pairing deletion.
+Tap to start and tap again to stop in dictation, local recording and wireless microphone modes. Capture locks the selected target and stops on disconnect or loss of foreground. The iPhone separates routine reconnection from explicit pairing deletion.
+
+The following state machine applies only to hold-to-talk in a Codex conversation. Opening the picker never opens a text field. Select a destination before recording.
 
 ```text
 idle → hold threshold → preparing → recording → finishing → awaiting receipt

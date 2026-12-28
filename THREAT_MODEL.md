@@ -6,7 +6,14 @@ Wrist Remote carries user-triggered button actions, short microphone captures, f
 
 Codex voice requires Internet access: the Watch streams original PCM through iPhone, the Mac writes an owner-only temporary WAV, and `CodexNativeVoiceTranscriber` sends it to the fixed first-party Codex transcription service using the signed-in account's in-memory app-server authentication. After target revalidation, returned text is queued through local app-server stdin/stdout. Private-only control describes inbound remote transport, not offline transcription. Foreground dictation remains a separate Speech-framework and temporary-pasteboard feature.
 
-This model includes the Codex voice boundary used in source version `0.6.0`. The new foreground Watch LAN HTTP button path is described in [Phone and Watch connections](docs/en/phone-watch-connection.md); voice still uses iPhone. It distinguishes implemented controls from deployment obligations and pending real-device acceptance. It does not claim that VPN wake-up, Watch reachability, haptics, voice, route handoff, or identity recovery has passed on a particular device set.
+Version 0.8 extends the [direct Watch connection](docs/en/phone-watch-connection.md) with independent trust, control receipts and live reading progress. Voice still needs the phone. VPN wake-up, physical haptics, microphone quality, route handoff and recovery require the [device checklist](docs/en/release-checklist.md).
+
+### Additional local data in 0.8
+
+- The pairing code image carries connection details and public identity material. Approval still requires a device-specific confirmation. The optional Copy action writes to the system pasteboard.
+- In Save Recording mode, owner-only M4A files persist until removed. Viewing the latest five does not purge older files. Wireless microphone mode sends audio to the chosen virtual device. A receiving program may retain audio under its own policy.
+- The reader sends session metadata and progress to the bridge. Scripts stay on the reading device. A title can be visible on another paired controller.
+- TV control runs an explicitly selected local adb tool with predefined commands. The user must trust that tool and authorize the television separately. Stopping control in the bridge does not revoke permissions granted on the television.
 
 ### Components and source
 

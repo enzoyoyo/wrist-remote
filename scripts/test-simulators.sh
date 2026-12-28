@@ -88,7 +88,9 @@ if not candidates:
 latest_version = max(item[0] for item in candidates)
 latest = sorted(
     (item for item in candidates if item[0] == latest_version),
-    key=lambda item: item[1],
+    # Keep the smallest available watch in the gate. Its safe area has
+    # exposed overlaps that larger watch displays can hide.
+    key=lambda item: (0 if platform == "watchOS" and "40mm" in item[1] else 1, item[1]),
 )
 _, name, udid = latest[0]
 print(f"{udid}|{name}")
@@ -118,11 +120,29 @@ xcodebuild \
   -derivedDataPath "$TEMP_ROOT/iOSDerivedData" \
   -resultBundlePath "$RESULT_ROOT/ios-unit.xcresult" \
   -parallel-testing-enabled NO \
+  -collect-test-diagnostics never \
+  -jobs 3 \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
   test
 
-print -- "watchOS UI-smoke destination: $WATCH_NAME"
+print -- "iPhone controls and reading UI destination: $IOS_NAME"
+xcodebuild \
+  -project "$PROJECT" \
+  -scheme WristReadingUI \
+  -configuration Debug \
+  -destination "platform=iOS Simulator,id=$IOS_UDID" \
+  -derivedDataPath "$TEMP_ROOT/iOSDerivedData" \
+  -resultBundlePath "$RESULT_ROOT/iphone-ui.xcresult" \
+  -parallel-testing-enabled NO \
+  -collect-test-diagnostics never \
+  -jobs 3 \
+  -only-testing:WristRemoteUITests/WristPhoneUITests \
+  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_REQUIRED=NO \
+  test
+
+print -- "watchOS control UI destination: $WATCH_NAME"
 xcodebuild \
   -project "$PROJECT" \
   -scheme WristRemoteWatchApp \
@@ -131,7 +151,10 @@ xcodebuild \
   -derivedDataPath "$TEMP_ROOT/WatchDerivedData" \
   -resultBundlePath "$RESULT_ROOT/watch-ui.xcresult" \
   -parallel-testing-enabled NO \
+  -collect-test-diagnostics never \
+  -jobs 3 \
   -only-testing:WristRemoteWatchUITests/WatchControlCenterUITests \
+  -only-testing:WristRemoteWatchUITests/WatchButtonDeckUITests \
   -only-testing:WristRemoteWatchUITests/WristRemoteWatchUITests/testCodexAndAllRemotePagesRemainReachable \
   -only-testing:WristRemoteWatchUITests/WristRemoteWatchUITests/testCodexConversationDestinationIsExplicitlySelectable \
   -only-testing:WristRemoteWatchUITests/WristRemoteWatchUITests/testConversationPickerAlwaysHasAnAppOwnedEscapePath \
@@ -139,6 +162,8 @@ xcodebuild \
   -only-testing:WristRemoteWatchUITests/WristRemoteWatchUITests/testPopulatedLongTitleLayoutKeepsVoiceAndRepeatedCloseReachable \
   -only-testing:WristRemoteWatchUITests/WristRemoteWatchUITests/testLargeTypeKeepsVoiceAndPickerEscapeReachable \
   -only-testing:WristRemoteWatchUITests/WristRemoteWatchUITests/testSelectedDestinationKeepsItsFullReadableIdentity \
+  -only-testing:WristRemoteWatchUITests/WristRemoteWatchUITests/testVoiceFailureIsVisibleInlineAndInAccessibleStatus \
+  -only-testing:WristRemoteWatchUITests/WristRemoteWatchUITests/testBlankTaskIsSeparateFromProjectTaskAndCancelIsSafe \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
   test
@@ -153,9 +178,12 @@ xcodebuild \
   -destination "platform=iOS Simulator,id=$IPAD_UDID" \
   -derivedDataPath "$TEMP_ROOT/iPadDerivedData" \
   -resultBundlePath "$RESULT_ROOT/ipad-ui.xcresult" \
+  -only-testing:WristRemoteUITests/WristReadingUITests \
   -parallel-testing-enabled NO \
+  -collect-test-diagnostics never \
+  -jobs 3 \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
   test
 
-print -- "Simulator unit, Watch control-center and iPad reading UI tests passed."
+print -- "Simulator unit, iPhone remote, Watch control-center and iPad reading UI tests passed."

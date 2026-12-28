@@ -42,7 +42,8 @@ final class BridgeRuntimeOwnerTests: XCTestCase {
                     return RuntimeProbe()
                 }
             )
-            weak var retainedRuntime = owner?.runtime
+            weak var retainedRuntime: RuntimeProbe?
+            retainedRuntime = owner?.runtime
             let identity = try ObjectIdentifier(XCTUnwrap(owner?.runtime))
 
             for _ in 0..<3 {

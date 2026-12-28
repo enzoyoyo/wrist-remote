@@ -24,6 +24,14 @@ final class CodexHookReceiver {
 
     var onStateChange: ((State) -> Void)?
 
+    #if DEBUG
+    /// Tests pass port zero so the kernel reserves a free loopback port for
+    /// this listener. Read it after the main-queue readiness notification.
+    var boundPortForTesting: UInt16? {
+        queue.sync { listener?.port?.rawValue }
+    }
+    #endif
+
     init(
         coordinator: CodexTaskCoordinator,
         port: UInt16 = CodexHookReceiver.port,

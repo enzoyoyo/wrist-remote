@@ -1,216 +1,338 @@
 import AppKit
 import SwiftUI
 
-private enum BridgePanel: String, CaseIterable, Identifiable {
-    case overview = "控制中心", audio = "语音与录音", television = "电视", reading = "提词与阅读", settings = "连接与设置"
+enum BridgePanel: String, CaseIterable, Identifiable {
+    case overview = "设备连接"
+    case remote = "按键与动作"
+    case audio = "语音与录音"
+    case reading = "提词与阅读"
+    case television = "电视遥控"
+    case settings = "设置"
+
     var id: Self { self }
     var icon: String {
         switch self {
-        case .overview: "square.grid.2x2"
+        case .overview: "iphone.and.arrow.forward"
+        case .remote: "rectangle.grid.3x3"
         case .audio: "waveform"
-        case .television: "tv"
         case .reading: "text.book.closed"
-        case .settings: "slider.horizontal.3"
+        case .television: "tv"
+        case .settings: "gearshape"
         }
     }
 }
-private enum BridgePalette {
-    static let background = Color(red: 0.035, green: 0.055, blue: 0.09)
-    static let surface = Color(red: 0.075, green: 0.105, blue: 0.155)
-    static let gold = Color(red: 0.89, green: 0.73, blue: 0.43)
+
+/// The menu, commands and window share one destination, even while closed.
+@MainActor
+final class BridgeNavigation: ObservableObject {
+    static let windowID = "bridge"
+    @Published var panel: BridgePanel? = .overview
+    @Published var pairing: BridgePairingDevice?
+    @Published var showingHelp = false
+
+    func select(_ panel: BridgePanel, pairing: BridgePairingDevice? = nil) {
+        showingHelp = false
+        self.panel = panel
+        self.pairing = pairing
+    }
 }
 
 struct BridgeContentView: View {
     @ObservedObject var model: BridgeAppModel
-    @State private var panel: BridgePanel = .overview
+    @ObservedObject var navigation: BridgeNavigation
+    @StateObject private var tvDraft = BridgeTelevisionDraft()
+
+    private var selected: BridgePanel { navigation.panel ?? .overview }
 
     var body: some View {
-        HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 28) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Image(systemName: "applewatch").font(.system(size: 34, weight: .light)).foregroundStyle(BridgePalette.gold)
-                    Text("Wrist Remote").font(.title3.weight(.semibold))
-                    Text("腕上控制中心").font(.callout).foregroundStyle(.secondary)
-                }.padding(.top, 26)
-                VStack(spacing: 7) {
+        NavigationSplitView {
+            VStack(spacing: 0) {
+                List(selection: $navigation.panel) {
                     ForEach(BridgePanel.allCases) { item in
-                        Button { panel = item } label: {
-                            Label(item.rawValue, systemImage: item.icon)
-                                .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
-                                .padding(.horizontal, 12)
-                                .foregroundStyle(panel == item ? BridgePalette.gold : Color.primary)
-                                .background(panel == item ? BridgePalette.surface : .clear, in: RoundedRectangle(cornerRadius: 10))
-                        }.buttonStyle(.plain)
+                        Label(item.rawValue, systemImage: item.icon)
+                            .padding(.vertical, 4)
+                            .tag(item)
+                            .accessibilityIdentifier("panel-" + String(describing: item))
                     }
                 }
-                Spacer()
-                Label(model.statusTitle, systemImage: "link").font(.caption).foregroundStyle(.secondary)
-                Text("\(model.connectedClients.count) 台设备已连接").font(.caption).foregroundStyle(.secondary)
-            }.padding(20).frame(width: 210)
-            Divider().overlay(BridgePalette.surface)
-            Group {
-                switch panel {
-                case .overview: overview
-                case .audio: audio
-                case .television: BridgeTelevisionView(adapter: model.television)
-                case .reading: reading
-                case .settings: BridgeConnectionSettingsView(model: model)
-                }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .frame(minWidth: 920, idealWidth: 1000, minHeight: 670, idealHeight: 720)
-        .background(BridgePalette.background)
-        .preferredColorScheme(.dark)
-        .tint(BridgePalette.gold)
-    }
-
-    private var overview: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
+                .listStyle(.sidebar)
+                .scrollDisabled(false)
+                Spacer(minLength: 0)
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("抬腕，接着做。").font(.system(size: 34, weight: .light))
-                    Text("移动指针、切换画面，把声音送到电脑。").font(.title3).foregroundStyle(.secondary)
-                }
-                HStack(alignment: .top, spacing: 18) {
-                    feature("电脑控制", icon: "cursorarrow.motionlines", detail: "触控、滚动、媒体与演示\n在手表选择模式即可操作。")
-                    feature("语音与录音", icon: "mic", detail: "输入文字、保存录音、无线麦\n三种模式独立选择。")
-                }
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("连接状态").font(.headline)
-                    if model.connectedClients.isEmpty {
-                        Label("等待 iPhone 或 Apple Watch", systemImage: "link.badge.plus")
-                        Text("在「连接与设置」打开配对入口，完成一次设备确认。").foregroundStyle(.secondary)
-                    } else {
-                        ForEach(model.connectedClients) { client in
-                            Label(client.name, systemImage: client.transport == "HTTP" ? "applewatch" : "iphone")
-                        }
+                    Button { navigation.showingHelp = true } label: {
+                        Label("使用说明", systemImage: "questionmark.circle")
                     }
-                    Divider()
-                    Label(model.isAccessibilityTrusted ? "电脑控制权限已开启" : "电脑控制需要辅助功能权限",
-                          systemImage: model.isAccessibilityTrusted ? "checkmark.circle" : "hand.raised")
-                    if !model.isAccessibilityTrusted { Button("开启辅助功能权限", action: model.requestAccessibility) }
-                }.padding(22).frame(maxWidth: .infinity, alignment: .leading).background(BridgePalette.surface, in: RoundedRectangle(cornerRadius: 18))
-                HStack {
-                    Button("配对与设置") { panel = .settings }.buttonStyle(.borderedProminent)
-                    Button("设置语音") { panel = .audio }.buttonStyle(.bordered)
-                }.controlSize(.large)
-                Text("手表显示实际连接与录音状态。失联时操作停止，恢复后由你重新操作。")
-                    .font(.callout).foregroundStyle(.secondary)
-            }.padding(34)
-        }
-    }
-
-    private func feature(_ title: String, icon: String, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 15) {
-            Image(systemName: icon).font(.system(size: 28, weight: .light)).foregroundStyle(BridgePalette.gold)
-            Text(title).font(.title2.weight(.medium))
-            Text(detail).font(.callout).foregroundStyle(.secondary).lineSpacing(5)
-        }.padding(22).frame(maxWidth: .infinity, minHeight: 170, alignment: .leading)
-            .background(BridgePalette.surface, in: RoundedRectangle(cornerRadius: 18))
-    }
-
-    private var noIndependentDeviceNote: some View {
-        Text("本机没有可用的独立虚拟音频设备，此功能暂不可用。BlackHole 2ch 由现有遥控使用，已排除。")
-            .font(.callout).foregroundStyle(BridgePalette.gold)
-    }
-
-    /// A saved device that is no longer offered reads as unselected instead of a blank picker.
-    private func offeredDevice(_ selection: Binding<String>) -> Binding<String> {
-        Binding(
-            get: { model.audioOutputDevices.contains { $0.id == selection.wrappedValue } ? selection.wrappedValue : "" },
-            set: { selection.wrappedValue = $0 }
-        )
-    }
-
-    private var audio: some View {
-        Form {
-            Section {
-                Text("声音，分三种用。").font(.system(size: 28, weight: .light))
-                Text(model.audioModeStatus).foregroundStyle(.secondary)
-            }
-            Section("语音输入") {
-                Text("手表选「语音输入」，开始说话，停止后输入 Mac 当前文本框。需要语音识别与辅助功能权限。")
-                Button("允许语音识别", action: model.requestSpeechAuthorization)
-            }
-            Section("Codex 原生听写") {
-                Text("此功能尚未完成，当前版本不可用。")
-                    .foregroundStyle(.secondary)
-            }
-            Section("保存录音") {
-                Text("手表选「保存录音」，以单声道 AAC（M4A）边收边存，16 kbps，每分钟约 150 KB。每段最多 115 秒，到时自动保存。音频只留在本机。")
-                Button("打开录音文件夹", action: model.showRecordings)
-                if let url = model.lastSavedRecording { Text(url.lastPathComponent).font(.caption).textSelection(.enabled) }
-            }
-            Section("无线麦输出") {
-                Picker("虚拟音频设备", selection: offeredDevice($model.selectedAudioOutputUID)) {
-                    Text("请选择").tag("")
-                    ForEach(model.audioOutputDevices) { device in Text(device.name).tag(device.id) }
+                    .buttonStyle(.link)
+                    .accessibilityIdentifier("open-help")
+                    .disabled(model.pairingRequest != nil)
+                    Divider().padding(.vertical, 4)
+                    if model.isPreview {
+                        Label("隔离预览", systemImage: "testtube.2").font(.callout)
+                    }
+                    Label(model.isPaused ? "已暂停" : model.connectedClients.isEmpty ? model.statusTitle :
+                            "已连接 \(model.connectedClients.count) 台设备",
+                          systemImage: model.isPaused ? "pause.circle" : model.connectedClients.isEmpty ? "link.badge.plus" : "link")
+                        .font(.callout)
+                        .lineLimit(2)
+                        .accessibilityIdentifier("service-summary")
+                    Text("智表  \(WristProductVersion.current)")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
-                if model.audioOutputDevices.isEmpty { noIndependentDeviceNote }
-                Button("刷新设备", action: model.refreshAudioOutputs)
-                Text("在会议或录制软件中，把同一个虚拟设备选为麦克风输入。这里仅改变本 App 的输出，不更改系统默认声音设备。")
-                    .foregroundStyle(.secondary)
-                Text("前台测试模式：经 iPhone 传输，115 秒自动停止。息屏、断线或积压会停止，实际延迟与收音需真机确认。")
-                    .font(.callout).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
             }
-        }.formStyle(.grouped).scrollContentBackground(.hidden).task { model.refreshAudioOutputs() }
-    }
-
-    private var reading: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            Image(systemName: "text.book.closed").font(.system(size: 42, weight: .light)).foregroundStyle(BridgePalette.gold)
-            Text("把内容放在 iPad，\n把节奏留在手腕。").font(.system(size: 30, weight: .light))
-            Text("1. 在 iPad 安装同一伴侣 App，并配对这台 Mac。\n2. 打开「提词与阅读会话」，粘贴或导入文本。\n3. 开始会话后，在手表设备列表选中它。")
-                .font(.body).lineSpacing(12)
-            Text("手表可切段、暂停与调速，iPad 支持镜像提词。会话离开前台即停止，不会替其他 App 接收操作。")
-                .foregroundStyle(.secondary)
-            Spacer()
-        }.padding(40).frame(maxWidth: .infinity, alignment: .leading)
+            .navigationSplitViewColumnWidth(min: 165, ideal: 195, max: 245)
+            .navigationTitle("智表")
+        } detail: {
+            VStack(spacing: 0) {
+                if let request = model.pairingRequest, navigation.pairing == nil {
+                    BridgeApprovalView(model: model, request: request)
+                        .padding(.horizontal, 24).padding(.vertical, 16)
+                    Divider()
+                } else if let error = model.operationError {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle")
+                        Text(error).textSelection(.enabled).lineLimit(4)
+                        Spacer()
+                        Button { model.operationError = nil } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain).accessibilityLabel("关闭提示")
+                    }.padding(.horizontal, 24).padding(.vertical, 12)
+                    Divider()
+                }
+                Group {
+                    switch selected {
+                    case .overview:
+                        BridgeOverview(model: model, panel: $navigation.panel, pairing: $navigation.pairing)
+                    case .remote:
+                        BridgeButtonView(model: model)
+                    case .audio:
+                        BridgeAudioView(model: model)
+                    case .reading:
+                        BridgeReadingView(reader: model.reading, connected: model.hasPhone, paused: model.isPaused) {
+                            if model.isPaused { model.setPaused(false) }
+                            else { navigation.pairing = .iphone }
+                        }
+                    case .television:
+                        BridgeTelevisionView(adapter: model.television, draft: tvDraft, preview: model.isPreview, paused: model.isPaused)
+                    case .settings:
+                        BridgeConnectionSettingsView(model: model)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            .navigationTitle(selected.rawValue)
+            .toolbar {
+                ToolbarItemGroup {
+                    Button { model.checkConnection() } label: {
+                        if model.checkingConnection { ProgressView().controlSize(.small) }
+                        else { Label("重新检查连接", systemImage: "arrow.clockwise") }
+                    }
+                    .accessibilityIdentifier("check-connection")
+                    .keyboardShortcut("r")
+                    .disabled(model.isPaused || model.checkingConnection)
+                    .help("重新检查连接和权限 (⌘R)")
+                    if !WristInternetRelayConfiguration.isEnabledForCurrentBuild {
+                        Button { model.setPaused(!model.isPaused) } label: {
+                            Label(model.isPaused ? "恢复连接" : "暂停连接", systemImage: model.isPaused ? "play.circle" : "pause.circle")
+                        }
+                        .accessibilityIdentifier("pause-connections")
+                        .disabled(model.revokingDevices || (!model.isPaused && !model.canPause))
+                        .help(model.isPaused ? "恢复连接" : (model.canPause ? "暂停接收遥控，断开当前设备" : "请先结束语音"))
+                    }
+                }
+            }
+        }
+        .navigationSplitViewStyle(.balanced)
+        .frame(minWidth: 780, idealWidth: 910, minHeight: 540, idealHeight: 635)
+        .sheet(item: $navigation.pairing) { device in BridgePairingSheet(model: model, device: device) }
+        .sheet(isPresented: $navigation.showingHelp) {
+            BridgeHelpSheet(navigation: navigation)
+        }
+        .onChange(of: model.pairingRequest?.id) { id in
+            if id != nil { navigation.showingHelp = false }
+        }
+        .onChange(of: model.isPaused) { paused in
+            if paused {
+                navigation.pairing = nil
+                if selected != .settings { navigation.select(.overview) }
+            }
+        }
+        .onDisappear { navigation.pairing = nil; navigation.showingHelp = false }
     }
 }
 
-private struct BridgeTelevisionView: View {
-    @ObservedObject var adapter: WristTelevisionAdapter
-    @State private var name = "客厅电视"
-    @State private var address = ""
-    @State private var executable = ""
+/// All pages use a common readable column. The native sidebar and toolbar
+/// continue to adapt to system appearance, text and contrast preferences.
+struct BridgePage<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
     var body: some View {
-        Form {
-            Section {
-                Text("电视遥控").font(.system(size: 28, weight: .light))
-                Text(adapter.status).foregroundStyle(.secondary)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24, content: content)
+                .frame(maxWidth: 770, alignment: .leading)
+                .padding(.horizontal, 30).padding(.vertical, 26)
+                .frame(maxWidth: .infinity)
+        }
+    }
+}
+
+struct BridgeSection<Content: View>: View {
+    let title: String
+    @ViewBuilder var content: () -> Content
+
+    init(_ title: String, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.content = content
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 0, content: content)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+struct BridgeRow<Trailing: View>: View {
+    let icon: String
+    let title: String
+    let detail: String
+    @ViewBuilder let trailing: () -> Trailing
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 13) {
+            Image(systemName: icon).font(.title2).foregroundStyle(.secondary)
+                .frame(width: 30).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.body.weight(.medium))
+                Text(detail).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Section("Android / Google TV") {
-                TextField("设备名称", text: $name)
-                TextField("局域网地址与端口", text: $address, prompt: Text("192.168.x.x:5555"))
-                HStack {
-                    Text(executable.isEmpty ? "选择本机 adb 程序" : URL(fileURLWithPath: executable).lastPathComponent)
-                    Spacer()
-                    Button("选择程序…") {
-                        let picker = NSOpenPanel(); picker.canChooseDirectories = false; picker.allowsMultipleSelection = false
-                        if picker.runModal() == .OK, let path = picker.url?.path { executable = path }
+            Spacer(minLength: 6)
+            trailing().fixedSize(horizontal: true, vertical: false)
+        }.padding(.vertical, 11)
+    }
+}
+
+private struct BridgeOverview: View {
+    @ObservedObject var model: BridgeAppModel
+    @Binding var panel: BridgePanel?
+    @Binding var pairing: BridgePairingDevice?
+
+    var body: some View {
+        BridgePage {
+            nextStep
+            if model.didRevokeDevices {
+                Label("已撤销所有设备授权，恢复后请重新配对。", systemImage: "checkmark.circle")
+                    .accessibilityIdentifier("trust-cleared")
+            }
+            if let receipt = model.inputReceipt { BridgeReceiptView(receipt: receipt) }
+            Divider()
+            BridgeSection("设备") {
+                device(.iphone)
+                Divider()
+                device(.watch)
+            }
+            BridgeSection("这台 Mac") {
+                BridgeRow(icon: "hand.raised", title: "电脑控制",
+                          detail: model.isAccessibilityTrusted ? "辅助功能已允许" : "移动指针和发送按键需要辅助功能权限") {
+                    if model.isAccessibilityTrusted {
+                        Label("已允许", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                    } else {
+                        Button("去授权", action: model.requestAccessibility).accessibilityIdentifier("allow-accessibility")
                     }
                 }
-                HStack {
-                    Button("连接电视") {
-                        Task { await adapter.connect(.init(name: name, address: address, executablePath: executable)) }
-                    }.disabled(adapter.isBusy)
-                    Button("停用") { adapter.disconnect() }
+                Divider()
+                BridgeRow(icon: "rectangle.grid.3x3", title: "按键映射",
+                          detail: model.activeProfile.map { "已启用 \($0.enabledGestureCount) / 36 个手势，在 iPhone 的「按键与手感」中修改。" } ?? "在 iPhone 的「按键与手感」中设置并同步。") {
+                    Button("查看按键") { panel = .remote }.accessibilityIdentifier("show-bindings")
                 }
-                Text("需要电视开启网络调试，并在电视上允许这台 Mac。连接后，手表设备列表会出现电视；方向、确认、返回、播放和音量均为固定按键。")
+            }
+            if let timestamp = model.checkedConnectionAt, !model.isPaused {
+                Text("上次检查 \(timestamp.formatted(date: .omitted, time: .standard))")
                     .font(.callout).foregroundStyle(.secondary)
             }
-            Section("其他电视") {
-                Text("Apple TV 当前尚未接入。请使用其系统遥控器；这里不会把未配对设备显示为可控制。")
-                    .foregroundStyle(.secondary)
-            }
-        }.formStyle(.grouped).scrollContentBackground(.hidden)
-            .onAppear {
-                if let configuration = adapter.configuration {
-                    name = configuration.name
-                    address = configuration.address
-                    executable = configuration.executablePath
+        }
+    }
+
+    private var nextStep: some View {
+        let step = model.dashboard
+        return HStack(alignment: .center, spacing: 20) {
+            VStack(alignment: .leading, spacing: 9) {
+                Text(step.title).font(.system(size: 25, weight: .medium)).accessibilityAddTraits(.isHeader)
+                Text(model.didRevokeDevices ? "恢复服务后，给自己的设备重新配对。" : step.detail)
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if step.nextStep == .preparing {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button(action: { perform(step.nextStep) }) {
+                        if model.checkingConnection && [.retryNetwork, .retryIdentity].contains(step.nextStep) {
+                            HStack { ProgressView().controlSize(.small); Text("正在检查") }
+                        } else {
+                            Label(step.button, systemImage: step.icon)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .padding(.top, 5)
+                    .accessibilityIdentifier("next-step")
+                    .disabled(model.revokingDevices || (model.checkingConnection && [.retryNetwork, .retryIdentity].contains(step.nextStep)))
                 }
             }
+            Spacer(minLength: 0)
+            // Launch Services can still return the previous version's artwork
+            // after an in-place update. Draw from the same paths as the icons.
+            Canvas { context, size in
+                context.withCGContext { WristBrandMark.drawTile(in: $0, side: size.width) }
+            }
+            .frame(width: 80, height: 80)
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .shadow(color: .black.opacity(0.12), radius: 3, y: 2)
+            .frame(width: 98, height: 98)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private func perform(_ step: BridgeDashboard.NextStep) {
+        switch step {
+        case .resume: model.setPaused(false)
+        case .preparing: break
+        case .retryIdentity, .retryNetwork: model.checkConnection()
+        case .pairPhone: pairing = .iphone
+        case .grantAccess: model.requestAccessibility()
+        case .useRemote: panel = .remote
+        }
+    }
+
+    private func device(_ device: BridgePairingDevice) -> some View {
+        let phone = device == .iphone
+        let clients = model.connectedClients.filter { $0.transport == (phone ? "TCP" : "HTTP") }
+        let lastReturn = model.connectedClients.compactMap(\.watchReturnAt).max()
+        let subtitle = phone ? "已配对的设备可自动连接。新设备请用相机扫码。" :
+            (model.directBridgeConfiguration != nil ? (model.hasPhone ? "在手表的「连接设置」中打开直连。" : "先连接 iPhone，再在手表上开启直连。") :
+             "直连服务暂不可用，语音和中转控制请使用 iPhone。")
+        return BridgeRow(icon: phone ? "iphone" : "applewatch",
+                         title: phone ? "iPhone 或 iPad" : "Apple Watch",
+                         detail: model.isPaused ? "服务已暂停" : BridgeDashboard.deviceDetail(
+                            isPhone: phone, names: clients.map(\.name), lastReturn: lastReturn, fallback: subtitle,
+                            disconnectedReturn: model.hasPhone ? nil : model.lastRelayedWatchReturn)) {
+            Button(clients.isEmpty ? (phone ? "配对 iPhone" : (lastReturn == nil ? "连接手表" : "设置直连")) : "添加设备") { pairing = device }
+                .accessibilityIdentifier(phone ? "pairIPhone" : "pairAppleWatch")
+                .disabled(model.isPaused)
+        }
+    }
+}
+
+struct BridgeReceiptView: View {
+    let receipt: BridgeInputReceipt
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: receipt.accepted ? "checkmark.circle" : "exclamationmark.circle")
+            Text(receipt.title)
+            Text(receipt.accepted ? "已提交" : "未执行，请检查映射和权限").foregroundStyle(.secondary)
+            Spacer()
+            Text(receipt.date, style: .time).foregroundStyle(.secondary)
+        }.font(.callout).accessibilityElement(children: .combine)
     }
 }

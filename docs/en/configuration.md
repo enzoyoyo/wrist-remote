@@ -78,7 +78,7 @@ These overrides affect only the mobile targets. Keep `WRISTREMOTE_BRIDGE_BUNDLE_
 `make install-mac` installs to the default per-user location. To upgrade a verified Bridge at another location, use:
 
 ```bash
-scripts/build-macos.sh --install --target-app /absolute/path/WristRemoteBridge.app
+scripts/build-macos.sh --install --target-app /absolute/path/智表.app
 ```
 
 The target must be an absolute, non-symlinked `.app` path. The installer compares the existing target's readable Bundle ID with the verified build product and refuses a mismatch. If a deliberate legacy target does not use the prefix-derived default, set `WRISTREMOTE_BRIDGE_BUNDLE_IDENTIFIER` in ignored `Config/Local.xcconfig` only after independently confirming the intended target and its Bundle ID.
@@ -139,7 +139,7 @@ A custom application uses a bridge-generated internal profile ID. The iPhone doe
 
 - Watch Microphone: capture only after explicit voice interaction.
 - iPhone/bridge Local Network: Bonjour and LAN transport.
-- Tailscale VPN on iPhone and Mac: optional private-network route; controlled in the Tailscale app and operating system, not by Wrist Remote.
+- Tailscale VPN on iPhone and Mac: optional private-network route; controlled in the Tailscale app and operating system, not by 智表.
 - Bridge Accessibility: button actions and foreground-dictation text injection.
 - Bridge Speech Recognition: system Speech framework for foreground dictation only.
 - Launch at Login: an explicit user choice in the bridge, not a build-script side effect.

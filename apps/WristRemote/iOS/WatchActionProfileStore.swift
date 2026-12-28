@@ -23,11 +23,16 @@ final class WatchActionProfileStore: ObservableObject {
     static let storageKey = "WristRemote.watchActionProfile.v1"
 
     @Published private(set) var profile: WatchActionProfileWire
+    private static let feedbackKey = "WristRemote.phoneButtonFeedback"
+    @Published var phoneFeedbackEnabled: Bool {
+        didSet { defaults.set(phoneFeedbackEnabled, forKey: Self.feedbackKey) }
+    }
 
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.phoneFeedbackEnabled = defaults.object(forKey: Self.feedbackKey) as? Bool ?? true
         if let data = defaults.data(forKey: Self.storageKey),
            let decoded = try? JSONDecoder().decode(WatchActionProfileWire.self, from: data),
            let normalized = try? Self.sanitizedForWristRemote(decoded).validatedAndNormalized() {
@@ -53,31 +58,21 @@ final class WatchActionProfileStore: ObservableObject {
         _ action: WatchActionKindWire,
         for command: WatchRemoteCommand,
         trigger: WatchActionTrigger,
-        defaultApplicationProfileID: String? = nil
+        applicationProfileID: String? = nil,
+        shortcut: WatchShortcutWire? = nil
     ) {
-        var binding = self.binding(for: command, trigger: trigger)
-        guard binding.action != action
-                || (action == .openCustomApplication
-                    && binding.applicationProfileID != defaultApplicationProfileID)
-        else { return }
-
+        let binding: WatchActionBindingWire
         switch action {
         case .customShortcut:
-            binding = WatchActionBindingWire(
-                action: action,
-                shortcut: binding.shortcut ?? WatchShortcutKeyOption.returnKey.shortcut
-            )
+            guard let shortcut else { return }
+            binding = WatchActionBindingWire(action: action, shortcut: shortcut)
         case .openCustomApplication:
-            guard let defaultApplicationProfileID,
-                  UUID(uuidString: defaultApplicationProfileID) != nil
-            else { return }
-            binding = WatchActionBindingWire(
-                action: action,
-                applicationProfileID: UUID(uuidString: defaultApplicationProfileID)?.uuidString
-            )
+            guard let raw = applicationProfileID, let id = UUID(uuidString: raw) else { return }
+            binding = WatchActionBindingWire(action: action, applicationProfileID: id.uuidString)
         default:
             binding = WatchActionBindingWire(action: action)
         }
+        guard binding != self.binding(for: command, trigger: trigger) else { return }
         update(binding, for: command, trigger: trigger)
     }
 
@@ -86,50 +81,49 @@ final class WatchActionProfileStore: ObservableObject {
         for command: WatchRemoteCommand,
         trigger: WatchActionTrigger
     ) {
-        let current = binding(for: command, trigger: trigger)
-        guard current.action == .customShortcut,
-              current.shortcut != shortcut
-        else { return }
-        update(
-            WatchActionBindingWire(action: .customShortcut, shortcut: shortcut),
-            for: command,
-            trigger: trigger
-        )
-    }
-
-    func setApplicationProfileID(
-        _ profileID: String,
-        for command: WatchRemoteCommand,
-        trigger: WatchActionTrigger
-    ) {
-        let current = binding(for: command, trigger: trigger)
-        guard current.action == .openCustomApplication,
-              let normalizedID = UUID(uuidString: profileID)?.uuidString,
-              current.applicationProfileID != normalizedID
-        else { return }
-        update(
-            WatchActionBindingWire(
-                action: .openCustomApplication,
-                applicationProfileID: normalizedID
-            ),
-            for: command,
-            trigger: trigger
-        )
+        guard binding(for: command, trigger: trigger).action == .customShortcut else { return }
+        setAction(.customShortcut, for: command, trigger: trigger, shortcut: shortcut)
     }
 
     func reset() {
         let defaults = Self.defaultProfile(revision: nextRevision)
-        guard defaults != profile else { return }
+        guard defaults.bindings != profile.bindings else { return }
         profile = defaults
         persist()
+    }
+
+    func firstUnavailableApp(in titles: [String: String]) -> (command: WatchRemoteCommand, trigger: WatchActionTrigger)? {
+        for command in WatchRemoteCommand.allCases {
+            for trigger in WatchActionTrigger.allCases {
+                let value = binding(for: command, trigger: trigger)
+                if value.action == .openCustomApplication,
+                   value.applicationProfileID.flatMap({ titles[$0] }) == nil {
+                    return (command, trigger)
+                }
+            }
+        }
+        return nil
     }
 
     func title(
         for command: WatchRemoteCommand,
         applicationTitles: [String: String]
     ) -> String {
-        let binding = binding(for: command, trigger: .singleClick)
+        profile.buttonTitle(for: command.wireButtonID) { binding in
+            actionTitle(binding, applicationTitles: applicationTitles)
+        }
+    }
+
+    private func actionTitle(_ binding: WatchActionBindingWire, applicationTitles: [String: String]) -> String {
         switch binding.action {
+        case .appSwitcher: return "切换 App"
+        case .commandCopy: return "复制"
+        case .commandPaste: return "粘贴"
+        case .commandQuit: return "退出 App"
+        case .commandReturn: return "⌘Return"
+        case .shiftReturn: return "⇧Return"
+        case .previousCommandLeft: return "上一个"
+        case .nextCommandRight: return "下一个"
         case .customShortcut:
             return binding.shortcut?.displayTitle ?? binding.action.displayTitle
         case .openCustomApplication:
@@ -240,10 +234,9 @@ extension WatchRemoteCommand {
 }
 
 enum WatchActionCategory: String, CaseIterable, Identifiable {
+    case custom
     case basic
     case system
-    case applications
-    case custom
 
     var id: String { rawValue }
 
@@ -251,7 +244,6 @@ enum WatchActionCategory: String, CaseIterable, Identifiable {
         switch self {
         case .basic: return "基本按键"
         case .system: return "系统与媒体"
-        case .applications: return "打开 App"
         case .custom: return "自定义"
         }
     }
@@ -271,9 +263,7 @@ extension WatchActionKindWire {
         case .showDesktop, .contextMenu, .appSwitcher, .volumeUp, .volumeDown,
              .volumeMute, .playPause, .previousCommandLeft, .nextCommandRight:
             return .system
-        case .openCustomApplication:
-            return .applications
-        case .customShortcut:
+        case .openCustomApplication, .customShortcut:
             return .custom
         }
     }
@@ -303,7 +293,7 @@ extension WatchActionKindWire {
         case .previousCommandLeft: return "上一个 Command-Left"
         case .nextCommandRight: return "下一个 Command-Right"
         case .customShortcut: return "自定义快捷键"
-        case .openCustomApplication: return "Mac 自定义 App"
+        case .openCustomApplication: return "打开 Mac App"
         }
     }
 }
@@ -316,6 +306,51 @@ struct WatchShortcutKeyOption: Identifiable, Equatable {
 
     var shortcut: WatchShortcutWire {
         WatchShortcutWire(keyCode: keyCode, modifierFlagsRawValue: 0, keyLabel: label)
+    }
+
+    /// Spoken names also help when the user cannot type an arrow or a delete glyph.
+    var selectionTitle: String {
+        switch keyCode {
+        case 53: return "Escape · 退出"
+        case 36: return "Return · 回车"
+        case 48: return "Tab · 制表"
+        case 49: return "Space · 空格"
+        case 51: return "⌫ 退格删除"
+        case 117: return "⌦ 向前删除"
+        case 123: return "← 左方向键"
+        case 124: return "→ 右方向键"
+        case 125: return "↓ 下方向键"
+        case 126: return "↑ 上方向键"
+        default: return label
+        }
+    }
+
+    private var aliases: String {
+        switch keyCode {
+        case 36: return "enter 换行"
+        case 51: return "backspace delete"
+        case 117: return "forward delete del"
+        case 123: return "left arrow 左箭头"
+        case 124: return "right arrow 右箭头"
+        case 125: return "down arrow 下箭头"
+        case 126: return "up arrow 上箭头"
+        default: return ""
+        }
+    }
+
+    static func matching(_ options: [Self], search: String) -> [Self] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: .widthInsensitive, locale: nil)
+        guard !query.isEmpty else { return options }
+        // Searching for a letter or digit should find that key, not every
+        // description or function key containing that character.
+        if query.count == 1, let first = query.first, first.isASCII, first.isLetter || first.isNumber {
+            return options.filter { $0.label.caseInsensitiveCompare(query) == .orderedSame }
+        }
+        return options.filter {
+            $0.selectionTitle.localizedCaseInsensitiveContains(query)
+                || $0.aliases.localizedCaseInsensitiveContains(query)
+        }
     }
 
     static let returnKey = WatchShortcutKeyOption(keyCode: 36, label: "Return")

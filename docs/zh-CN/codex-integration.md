@@ -88,4 +88,4 @@ Bridge 通过 Codex 本机 `thread/list` 读取最多 12 个最近会话，Watch
 
 ## 停用
 
-从自己的 Codex Hook 配置中删除 Wrist Remote 的两个 Hook 条目即可停止任务状态同步。Watch 的遥控按键、前台听写和其他输入设备配置不依赖 Codex Hook。若不需要会话发送功能，不选择目标、不录音即可；项目不会后台自动发送任何 Codex 内容。
+从自己的 Codex Hook 配置中删除 智表 的两个 Hook 条目即可停止任务状态同步。Watch 的遥控按键、前台听写和其他输入设备配置不依赖 Codex Hook。若不需要会话发送功能，不选择目标、不录音即可；项目不会后台自动发送任何 Codex 内容。

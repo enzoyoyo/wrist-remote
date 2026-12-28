@@ -28,8 +28,9 @@ make setup       # 工具、Local.xcconfig、XcodeGen 和 npm ci
 make doctor      # 只读环境检查
 make test        # Swift package、Bridge XCTest、Relay check
 make relay-audit # 锁定 Relay 依赖的高风险漏洞审计
-make test-simulators # iOS XCTest 与无需实时 Bridge 的 watchOS UI 冒烟测试
-make build       # 所有 Apple target 的无签名构建
+make test-simulators # iOS 单元测试，手机、平板和手表的隔离 UI 测试
+make test-mac-ui # 用已获辅助功能权限的终端测试隔离的 Mac 预览
+make build       # 模拟器与三端无签名 Release 构建，检查内嵌 Watch 版本
 make install-mac # 唯一身份可用时稳定本机签名，再受控安装
 make security    # 路径、凭据和 Git 历史扫描
 make verify      # 完整发布门禁，包括依赖审计和 Simulator 测试

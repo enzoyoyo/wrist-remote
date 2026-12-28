@@ -4,277 +4,200 @@ import SwiftUI
 
 struct BridgeConnectionSettingsView: View {
     @ObservedObject var model: BridgeAppModel
-    @State private var pairingSheet: BridgePairingDevice?
+    @State private var confirmNext = false
+    @State private var confirmRevocation = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-            Divider()
-            Form {
-                Section("iPhone 与 Apple Watch") {
-                    connectionRow(
-                        title: "iPhone",
-                        symbol: "iphone",
-                        detail: "扫码连接 Mac，手机也能直接遥控。",
-                        clients: model.connectedClients.filter { $0.transport == "TCP" },
-                        device: .iphone
-                    )
-                    connectionRow(
-                        title: "Apple Watch",
-                        symbol: "applewatch",
-                        detail: "先用 iPhone 完成设置，之后在同一局域网内直连 Mac。",
-                        clients: model.connectedClients.filter { $0.transport == "HTTP" },
-                        device: .watch
-                    )
-                    Text("12 个按键，支持单击、双击、长按。映射在 iPhone 中设置；触控与媒体支持 Watch 直连，语音经 iPhone 中转。")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+        Form {
+            Section("常规") {
+                Toggle("登录时启动", isOn: Binding(get: { model.launchAtLoginEnabled }, set: model.setLaunchAtLogin))
+                    .accessibilityIdentifier("launch-at-login")
+                if model.launchAtLoginStatus == .requiresApproval {
+                    Button("打开登录项设置", action: SMAppService.openSystemSettingsLoginItems)
                 }
-
-                Section("服务状态") {
-                    LabeledContent("状态") {
-                        HStack(spacing: 7) {
-                            Circle()
-                                .fill(statusColor)
-                                .frame(width: 8, height: 8)
-                            if case .loadingIdentity = model.serverStatus {
-                                ProgressView()
-                                    .controlSize(.small)
-                            }
-                            Text(model.statusTitle)
-                            if model.canRetryServerIdentity {
-                                Button("重试读取") {
-                                    model.retryServerIdentity()
+                LabeledContent("辅助功能") {
+                    HStack {
+                        Text(model.isAccessibilityTrusted ? "已允许" : "需要授权").foregroundStyle(.secondary)
+                        Button("打开设置", action: model.requestAccessibility)
+                    }
+                }
+                BridgeSpeechPermission(model: model)
+            }
+            Section("连接") {
+                LabeledContent("本机服务", value: model.statusTitle)
+                if !model.isPaused {
+                    Text(model.statusDetail).font(.callout).foregroundStyle(.secondary)
+                    LabeledContent("Apple Watch 直连", value: model.directBridgeConfiguration == nil ? "尚未就绪" : "可连接")
+                    LabeledContent("iPhone 扫码配对", value: model.phonePairingLink == nil ? "尚未就绪" : "可连接")
+                }
+                Toggle("允许 Tailscale 私有网络连接",
+                       isOn: Binding(get: { model.tailnetAccessEnabled }, set: model.setTailnetAccessEnabled))
+                    .accessibilityIdentifier("tailnet-access")
+                if model.tailnetAccessEnabled && !model.isPaused {
+                    LabeledContent("Tailscale", value: model.tailnetStatusTitle)
+                    Text(model.tailnetStatusDetail).font(.callout).foregroundStyle(.secondary)
+                }
+                Text("仅供 iPhone 或 iPad 跨网络连接。手表直连仍需局域网。")
+                    .font(.callout).foregroundStyle(.secondary)
+                LabeledContent("公网中继", value: model.internetRelayStatusTitle)
+                if !WristInternetRelayConfiguration.isEnabledForCurrentBuild {
+                    HStack {
+                        Text("设备配对")
+                        Spacer()
+                        if model.revokingDevices { ProgressView().controlSize(.small) }
+                        Button("撤销所有设备授权…", role: .destructive) { confirmRevocation = true }
+                            .accessibilityIdentifier("manage-trust")
+                            .disabled(model.revokingDevices || (!model.isPaused && !model.canPause))
+                            .confirmationDialog("撤销所有设备授权并暂停连接？",
+                                                isPresented: $confirmRevocation, titleVisibility: .visible) {
+                                Button("撤销授权并暂停", role: .destructive) {
+                                    Task { await model.revokePairedDevices() }
                                 }
+                                Button("取消", role: .cancel) {}
+                            } message: {
+                                Text("已连接的设备会断开。恢复连接后，iPhone、iPad 和手表需要重新核对配对码。按键设置和本机录音会保留。")
                             }
-                        }
                     }
-                    Text(model.statusDetail)
-                        .foregroundStyle(.secondary)
-                        .font(.callout)
-                    LabeledContent("Watch 直连服务") {
-                        Text(model.directBridgeConfiguration == nil ? "暂不可用" : "可配对")
-                            .foregroundStyle(.secondary)
+                    if model.didRevokeDevices {
+                        Text("已撤销所有设备授权。恢复连接后请重新配对。")
+                            .font(.callout).accessibilityIdentifier("trust-cleared")
                     }
                 }
-
-                Section("Codex") {
-                    LabeledContent("任务同步") {
-                        Text(model.codexHookStatusTitle)
-                            .foregroundStyle(.secondary)
-                    }
-                    LabeledContent("锁定的聊天") {
-                        HStack(spacing: 10) {
-                            Text(codexThreadLabel)
-                                .foregroundStyle(.secondary)
-                            Button("切换到下一条聊天") {
-                                model.followNextCodexThread()
-                            }
+            }
+            Section("Codex") {
+                LabeledContent("任务同步", value: model.codexHookStatusTitle)
+                LabeledContent("跟随的会话") {
+                    HStack {
+                        Text(threadLabel).foregroundStyle(.secondary)
+                        Button("跟随下一条任务…") { confirmNext = true }
                             .disabled(model.isWaitingForNextCodexThread)
-                        }
-                    }
-                    LabeledContent("当前聊天投递") {
-                        Text(model.codexDeliveryStatus)
-                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("follow-next")
                     }
                 }
-
-                Section("私有网络") {
-                    LabeledContent("Tailscale 连接") {
-                        HStack(spacing: 7) {
-                            Circle()
-                                .fill(tailnetStatusColor)
-                                .frame(width: 8, height: 8)
-                            Text(model.tailnetStatusTitle)
-                        }
-                    }
-                    Text(model.tailnetStatusDetail)
-                        .foregroundStyle(.secondary)
-                        .font(.callout)
-                    Toggle(
-                        "允许 Tailscale 私有网络连接",
-                        isOn: Binding(
-                            get: { model.tailnetAccessEnabled },
-                            set: model.setTailnetAccessEnabled
-                        )
-                    )
-                    Text("用于 iPhone 私有网络连接。Watch 直连当前仅使用局域网；不会开启 Funnel、端口映射或公网监听。")
-                        .foregroundStyle(.secondary)
-                        .font(.callout)
-                    LabeledContent("公网控制", value: model.internetRelayStatusTitle)
-                }
-
-                Section("系统权限") {
-                    permissionRow(
-                        title: "辅助功能",
-                        value: model.isAccessibilityTrusted ? "已允许" : "需要允许",
-                        buttonTitle: "打开系统设置",
-                        action: model.requestAccessibility
-                    )
-                    permissionRow(
-                        title: "前台文字听写",
-                        value: model.speechAuthorizationTitle,
-                        buttonTitle: "请求权限",
-                        action: model.requestSpeechAuthorization
-                    )
-                    Text("这个权限只供“把文字输入当前文本框”的传统遥控功能使用。Codex 语音使用已登录账号的 Codex 转写服务，再把文字发到所选任务；不使用 Mac 听写权限。")
-                        .foregroundStyle(.secondary)
-                        .font(.callout)
-                    LabeledContent("前台听写语言") {
-                        Text(model.speechLocaleIdentifier)
-                            .foregroundStyle(.secondary)
-                    }
-                    Toggle(
-                        "登录时启动",
-                        isOn: Binding(
-                            get: { model.launchAtLoginEnabled },
-                            set: model.setLaunchAtLogin
-                        )
-                    )
-                }
-
-                Section("Apple Watch 自定义 App") {
-                    if model.applicationProfiles.isEmpty {
-                        Text("尚未添加。只在这里添加的 App 才会出现在 Wrist Remote 映射中。")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(model.applicationProfiles) { profile in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(profile.title)
-                                    Text(profile.bundleIdentifier)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button("移除", role: .destructive) {
-                                    model.removeApplication(id: profile.id)
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                        }
-                    }
-                    Button("添加 App…", action: model.addApplication)
-                }
-
-                if !model.lastTranscription.isEmpty {
-                    Section("最近一次语音") {
-                        Text(model.lastTranscription)
-                            .textSelection(.enabled)
-                    }
-                }
+                LabeledContent("最近投递", value: model.codexDeliveryStatus)
+                Text("在手表选择「Codex 会话」，确认目标后再说话。音频由已登录的 Codex 账号转写。")
+                    .font(.callout).foregroundStyle(.secondary)
             }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
         }
-        .frame(minWidth: 620, minHeight: 560)
-        .sheet(item: $pairingSheet) { device in
-            BridgePairingSheet(model: model, device: device)
-        }
-        .alert(
-            "连接 Wrist Remote",
-            isPresented: Binding(
-                get: { model.pairingRequest != nil && pairingSheet == nil },
-                set: { if !$0 { model.resolvePairing(false) } }
-            ),
-            presenting: model.pairingRequest
-        ) { _ in
-            Button("拒绝", role: .cancel) { model.resolvePairing(false) }
-            Button("允许") { model.resolvePairing(true) }
-        } message: { request in
-            Text("\(request.deviceName) 的确认码是 \(request.pairingCode)。请与设备上显示的六位数字核对；只有一致时才允许。")
-        }
-        .alert(
-            "操作未完成",
-            isPresented: Binding(
-                get: { model.operationError != nil },
-                set: { if !$0 { model.operationError = nil } }
-            )
-        ) {
-            Button("知道了") { model.operationError = nil }
+        .formStyle(.grouped)
+        .confirmationDialog("停止跟随当前会话？", isPresented: $confirmNext) {
+            Button("跟随下一条任务") { model.followNextCodexThread() }
+            Button("取消", role: .cancel) {}
         } message: {
-            Text(model.operationError ?? "")
+            Text("当前任务会从手表上清除。收到新的 Codex 任务后，手表会改为跟随它。")
         }
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text("腕上遥控桥")
-                .font(.title2.weight(.semibold))
-            Text("用 iPhone 或 Apple Watch 遥控这台 Mac。与其他遥控器、输入工具的配置相互独立。")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 18)
-    }
-
-    private func connectionRow(
-        title: String,
-        symbol: String,
-        detail: String,
-        clients: [WristRemoteClientSnapshot],
-        device: BridgePairingDevice
-    ) -> some View {
-        HStack(alignment: .center, spacing: 14) {
-            Image(systemName: symbol)
-                .font(.title2)
-                .frame(width: 26)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.headline)
-                Text(detail).font(.callout).foregroundStyle(.secondary)
-                Text(clients.isEmpty ? "未连接" : "已连接 · " + clients.map(\.name).joined(separator: "、"))
-                    .font(.caption)
-                    .foregroundStyle(clients.isEmpty ? Color.secondary : Color.primary)
-                    .accessibilityIdentifier(device == .iphone ? "iphoneConnectionStatus" : "watchConnectionStatus")
-            }
-            Spacer(minLength: 12)
-            Button(device == .iphone ? "连接 iPhone…" : "连接 Apple Watch…") {
-                pairingSheet = device
-            }
-            .accessibilityIdentifier(device == .iphone ? "pairIPhone" : "pairAppleWatch")
-        }
-        .padding(.vertical, 6)
-    }
-
-    private var statusColor: Color {
-        switch model.serverStatus {
-        case .connected: return .green
-        case .ready: return .blue
-        case .identityUnavailable, .failed: return .red
-        case .loadingIdentity: return .blue
-        case .stopped, .starting: return .secondary
-        }
-    }
-
-    private var tailnetStatusColor: Color {
-        switch model.tailnetStatus {
-        case .ready: return .green
-        case .starting, .waiting: return .blue
-        case .failed: return .orange
-        case .disabled: return .secondary
-        }
-    }
-
-    private var codexThreadLabel: String {
+    private var threadLabel: String {
         if model.isWaitingForNextCodexThread { return "等待下一条任务" }
-        guard let threadID = model.codexPinnedThreadID else { return "等待当前任务" }
-        return String(threadID.prefix(8)) + "…"
+        guard let thread = model.codexPinnedThreadID else { return "还没有任务" }
+        return String(thread.prefix(8)) + "…"
     }
+}
 
-    @ViewBuilder
-    private func permissionRow(
-        title: String,
-        value: String,
-        buttonTitle: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        LabeledContent(title) {
+struct BridgeSpeechPermission: View {
+    @ObservedObject var model: BridgeAppModel
+    var body: some View {
+        LabeledContent("语音识别") {
             HStack(spacing: 12) {
-                Text(value).foregroundStyle(.secondary)
-                Button(buttonTitle, action: action)
+                Text(model.speechAuthorizationTitle).foregroundStyle(.secondary)
+                if model.speechRequestInProgress { ProgressView().controlSize(.small) }
+                Button(model.speechAuthorization == .notDetermined ? "请求权限" : "打开设置",
+                       action: model.requestSpeechAuthorization)
+                    .disabled(model.speechRequestInProgress)
+                    .accessibilityIdentifier("speech-access")
             }
+        }
+    }
+}
+
+struct BridgeButtonView: View {
+    @ObservedObject var model: BridgeAppModel
+    @State private var trigger: WristRemoteTrigger = .singleClick
+    @State private var selected: WristRemoteButton = .ok
+    @State private var removing: BridgeApplicationProfile?
+
+    var body: some View {
+        BridgePage {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("按键映射").font(.title2.weight(.medium))
+                    Spacer()
+                    Picker("手势", selection: $trigger) {
+                        ForEach(WristRemoteTrigger.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }.pickerStyle(.segmented).labelsHidden().frame(width: 212)
+                        .accessibilityIdentifier("gesture-picker")
+                }
+                Text(model.activeProfile == nil ? "在 iPhone 的「按键与手感」同步配置。这里可先查看键位。" :
+                     "点选键位查看三种手势。此处只预览，不会操作电脑。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 9), count: 3), spacing: 9) {
+                ForEach(WristRemoteButton.layout) { button in
+                    let mapping = model.mappedAction(button, trigger: trigger)
+                    Button { selected = button } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: button.symbol)
+                                .font(.body.weight(.medium)).frame(width: 21)
+                                .foregroundStyle(button == selected ? Color.accentColor : Color.secondary)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(button.label).font(.body.weight(.medium))
+                                Text(mapping).font(.callout).foregroundStyle(.secondary)
+                                    .lineLimit(1).truncationMode(.middle)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 13)
+                        .frame(maxWidth: .infinity, minHeight: 58, alignment: .leading)
+                        .background(button == selected ? Color.accentColor.opacity(0.11) : Color(nsColor: .controlBackgroundColor),
+                                    in: RoundedRectangle(cornerRadius: 9))
+                        .overlay(RoundedRectangle(cornerRadius: 9)
+                            .strokeBorder(button == selected ? Color.accentColor : Color(nsColor: .separatorColor), lineWidth: button == selected ? 1.5 : 0.5))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(button.label)，\(trigger.label)，\(mapping)")
+                    .accessibilityAddTraits(button == selected ? .isSelected : [])
+                    .accessibilityIdentifier("binding-" + button.rawValue)
+                    .help(mapping)
+                }
+            }
+
+            BridgeSection("「\(selected.label)」的全部动作") {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(WristRemoteTrigger.allCases, id: \.self) { item in
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(item.label).font(.callout).foregroundStyle(.secondary)
+                            Text(model.mappedAction(selected, trigger: item))
+                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                                .accessibilityIdentifier("selected-" + item.rawValue)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+            if let receipt = model.inputReceipt { BridgeReceiptView(receipt: receipt) }
+            Divider()
+            BridgeSection("允许遥控打开的 App") {
+                ForEach(model.applicationProfiles) { app in
+                    HStack(spacing: 10) {
+                        Image(nsImage: NSWorkspace.shared.icon(forFile: app.applicationPath)).resizable().frame(width: 26, height: 26)
+                        Text(app.title).lineLimit(1)
+                        Spacer()
+                        Button("移除…") { removing = app }.accessibilityLabel("移除 " + app.title)
+                    }.padding(.vertical, 6)
+                }
+                HStack {
+                    Text("添加后，可在 iPhone 中把打开此 App 绑定到按键。").font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("添加 App…", action: model.addApplication).accessibilityIdentifier("add-app")
+                }
+            }
+        }
+        .alert(item: $removing) { app in
+            Alert(title: Text("移除「\(app.title)」？"), message: Text("已绑定这个 App 的动作需要在 iPhone 上重新设置。原应用会保留。"),
+                  primaryButton: .destructive(Text("移除")) { model.removeApplication(id: app.id) },
+                  secondaryButton: .cancel(Text("取消")))
         }
     }
 }

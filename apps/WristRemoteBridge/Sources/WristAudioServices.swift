@@ -1,6 +1,7 @@
 import AVFoundation
 import AudioToolbox
 import CoreAudio
+import Darwin
 import Foundation
 
 @MainActor
@@ -22,6 +23,19 @@ final class WristRecordingLibrary {
     let directory: URL
     private var activeID: UUID?
     private var activeURL: URL?
+    private struct StagedFile: Equatable {
+        let device: dev_t
+        let inode: ino_t
+
+        init?(_ url: URL) {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_nlink == 1, info.st_uid == geteuid() else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+        }
+    }
+    private var stagedFile: StagedFile?
     private var file: AVAudioFile?
     private var sampleCount = 0
     private let format = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1)!
@@ -37,12 +51,14 @@ final class WristRecordingLibrary {
         guard activeID == nil else { throw RecordingError.busy }
         let manager = FileManager.default
         let url = directory.appendingPathComponent(".Wrist-\(id.uuidString).partial.m4a")
-        var createdFile = false
+        var createdFile: StagedFile?
         do {
             try manager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let values = try directory.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
-            guard values.isDirectory == true, values.isSymbolicLink != true,
-                  !manager.fileExists(atPath: url.path) else { throw RecordingError.storageUnavailable }
+            try BridgeRecording.checkDirectory(directory)
+            var existing = stat()
+            guard lstat(url.path, &existing) != 0, errno == ENOENT else {
+                throw RecordingError.storageUnavailable
+            }
             try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
             let settings: [String: Any] = [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
@@ -53,13 +69,20 @@ final class WristRecordingLibrary {
                 AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
             ]
             file = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-            createdFile = true
-            try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            guard let original = StagedFile(url) else { throw RecordingError.storageUnavailable }
+            createdFile = original
+            let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+            guard fd >= 0 else { throw RecordingError.storageUnavailable }
+            defer { Darwin.close(fd) }
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_ino == original.inode, info.st_dev == original.device,
+                  fchmod(fd, 0o600) == 0 else { throw RecordingError.storageUnavailable }
+            stagedFile = original
             activeID = id; activeURL = url; sampleCount = 0
             return true
         } catch {
             file = nil
-            if createdFile { try? manager.removeItem(at: url) }
+            if let createdFile, createdFile == StagedFile(url) { try? manager.removeItem(at: url) }
             throw RecordingError.storageUnavailable
         }
     }
@@ -79,11 +102,17 @@ final class WristRecordingLibrary {
         guard activeID == id, let source = activeURL else { throw RecordingError.invalidSession }
         file = nil // Finalizes AAC frames and the M4A container before publication.
         activeID = nil; activeURL = nil
+        defer { stagedFile = nil; sampleCount = 0 }
+        guard let stagedFile, stagedFile == StagedFile(source) else {
+            throw RecordingError.storageUnavailable
+        }
         guard sampleCount > 0 else {
             try? FileManager.default.removeItem(at: source)
             throw RecordingError.empty
         }
-        let formatter = DateFormatter(); formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
         let destination = directory.appendingPathComponent("Wrist-\(formatter.string(from: Date()))-\(id.uuidString.prefix(8)).m4a")
         do {
             try FileManager.default.moveItem(at: source, to: destination)
@@ -97,7 +126,10 @@ final class WristRecordingLibrary {
     func cancel(id: UUID) {
         guard activeID == id else { return }
         file = nil
-        if let activeURL { try? FileManager.default.removeItem(at: activeURL) }
+        if let activeURL, let stagedFile, stagedFile == StagedFile(activeURL) {
+            try? FileManager.default.removeItem(at: activeURL)
+        }
+        stagedFile = nil
         activeID = nil; activeURL = nil; sampleCount = 0
     }
 }
@@ -215,8 +247,11 @@ final class WristLiveAudioOutput {
         player.play()
         self.engine = engine; self.player = player; outputUID = deviceUID
         lastPacket = Date(); totalSamples = 0
-        configurationObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.fail(OutputError.routeChanged.localizedDescription) }
+        configurationObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self, weak engine] _ in
+            Task { @MainActor in
+                guard let self, let engine, self.engine === engine else { return }
+                self.fail(OutputError.routeChanged.localizedDescription)
+            }
         }
         idleTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -235,9 +270,10 @@ final class WristLiveAudioOutput {
     func append(_ samples: [Int16]) -> Bool {
         guard let player, let engine, engine.isRunning,
               totalSamples <= 16_000 * 120 - samples.count,
-              let ticket = backlog.reserve(samples.count),
+              !samples.isEmpty,
               let buffer = AVAudioPCMBuffer(pcmFormat: AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!, frameCapacity: AVAudioFrameCount(samples.count)),
-              let channel = buffer.floatChannelData?.pointee else { return false }
+              let channel = buffer.floatChannelData?.pointee,
+              let ticket = backlog.reserve(samples.count) else { return false }
         buffer.frameLength = AVAudioFrameCount(samples.count)
         for (index, sample) in samples.enumerated() { channel[index] = Float(sample) / 32768 }
         let count = samples.count; let budget = backlog
@@ -248,11 +284,12 @@ final class WristLiveAudioOutput {
 
     /// Wait for queued samples to reach the selected audio device before closing it.
     func drain() async -> Bool {
-        let deadline = Date().addingTimeInterval(1.5)
-        while backlog.pendingFrames > 0 && Date() < deadline && !Task.isCancelled {
+        guard totalSamples > 0, let initialEngine = engine else { return false }
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(1500))
+        while engine === initialEngine && backlog.pendingFrames > 0 && ContinuousClock.now < deadline && !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(20))
         }
-        return !Task.isCancelled && backlog.pendingFrames == 0 && engine?.isRunning == true
+        return !Task.isCancelled && engine === initialEngine && backlog.pendingFrames == 0 && initialEngine.isRunning
     }
 
     func stop() {

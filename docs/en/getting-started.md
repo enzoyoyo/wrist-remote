@@ -1,5 +1,7 @@
 # Getting started
 
+For release downloads, see [Install and verify](../../INSTALL.md#english). The guide below covers repository builds and private signing.
+
 [简体中文](../zh-CN/getting-started.md)
 
 Start with the LAN path and add Tailscale only after local operation works. The checked-in personal build is private-only and does not expose a public Internet path. This isolates Apple signing, operating-system permissions, pairing, and mapping issues from private-network configuration.
@@ -55,9 +57,9 @@ Replace the Bundle prefix with a unique reverse-domain identifier you control an
 make install-mac
 ```
 
-The default destination is the current user's `Applications` directory. An existing app is moved to a timestamped backup first. The script automatically uses a single valid local `Apple Development` identity when one is available, producing a stable signature across reinstalls. It falls back to ad-hoc signing only when none exists, and refuses to guess when multiple identities are available. In that ambiguous case, provide one exact valid identity through the one-shot `WRIST_CODESIGN_IDENTITY` environment variable. Identity details are never printed or persisted by the script. This development install is not a Developer ID notarized distribution.
+The default destination is the current user's `Applications` directory. Quit the existing bridge before upgrading. The installer creates a timestamped ZIP of the old app, extracts it and verifies the signature. It then atomically swaps the bundles on the target volume and verifies the new app. Use `scripts/build-macos.sh --install --no-launch` to keep the app closed. To roll back, quit, move the new app aside, then extract the ZIP in the original directory. This restores the app bundle only. Pairing and preferences are separate. The script automatically uses a single valid local `Apple Development` identity when one is available, producing a stable signature across reinstalls. It falls back to ad-hoc signing only when none exists, and refuses to guess when multiple identities are available. In that ambiguous case, provide one exact valid identity through the one-shot `WRIST_CODESIGN_IDENTITY` environment variable. Identity details are never printed or persisted by the script. This development install is not a Developer ID notarized distribution.
 
-For a reviewed in-place upgrade at another location, run `scripts/build-macos.sh --install --target-app /absolute/path/WristRemoteBridge.app`. The target must be an absolute, non-symlinked `.app` whose Bundle ID matches the verified build. If the intended legacy Bridge uses a different, confirmed Bundle ID, set `WRISTREMOTE_BRIDGE_BUNDLE_IDENTIFIER` in ignored `Config/Local.xcconfig` before rebuilding. Installation refuses to proceed while any `WristRemoteBridge` process is running or cannot be resolved to an exact app path; it never kills the app. Quit every Bridge normally, then retry. See [configuration.md](configuration.md#controlled-mac-bridge-upgrade).
+For a reviewed in-place upgrade at another location, run `scripts/build-macos.sh --install --target-app /absolute/path/智表.app`. The target must be an absolute, non-symlinked `.app` whose Bundle ID matches the verified build. If the intended legacy Bridge uses a different, confirmed Bundle ID, set `WRISTREMOTE_BRIDGE_BUNDLE_IDENTIFIER` in ignored `Config/Local.xcconfig` before rebuilding. Installation refuses to proceed while any `WristRemoteBridge` process is running or cannot be resolved to an exact app path; it never kills the app. Quit every Bridge normally, then retry. See [configuration.md](configuration.md#controlled-mac-bridge-upgrade).
 
 Grant only the permissions needed by enabled features:
 

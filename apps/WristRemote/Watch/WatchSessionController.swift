@@ -205,130 +205,229 @@ final class WatchSessionController: NSObject, ObservableObject {
     }
     #endif
     @Published var selectedControlTargetID = "mac"
-    @Published private(set) var companionControlTargets: [WristControlTarget] = []
+    @Published private(set) var companionControlTargets: [WristControlTarget] = [] {
+        didSet {
+            if companionControlTargets.isEmpty {
+                watchDiscovery = .init()
+                if companionRoundTripMS != nil { companionRoundTripMS = nil }
+            }
+        }
+    }
+    private var watchDiscovery = WristWatchDiscovery()
+    @Published private(set) var companionRoundTripMS: Int?
     @Published private(set) var controlOutcome: String?
     @Published private(set) var controlFailed = false
-    private var inFlightControlCount = 0
-    private var controlGeneration = 0
-    private var pendingPointer = WristPointerBuffer()
-    private var pendingClickAt: Date?
+    private var controls = WristControlPipeline()
+    @Published private var targetQuery: UUID? {
+        didSet { targetQueryTimeout?.cancel(); targetQueryTimeout = nil }
+    }
+    private var targetQueryTimeout: Task<Void, Never>?
+    #if DEBUG && targetEnvironment(simulator)
+    private var controlFixture: WatchControlFixture?
+    #endif
 
     var controlTargets: [WristControlTarget] {
         directBridge.isControlReady ? directBridge.controlTargets : companionControlTargets
     }
     var selectedControlTarget: WristControlTarget? { controlTargets.first { $0.id == selectedControlTargetID } }
-    var canSendControl: Bool {
-        selectedControlTarget != nil && !isVoiceActive && !isVoiceStartPending
-            && (directBridge.isControlReady || (phoneIsReachable && hasFreshStatus && remoteStatus.isMacConnected))
+    private var controlRoute: WristControlPipeline.Route? {
+        #if DEBUG && targetEnvironment(simulator)
+        if controlFixture != nil && selectedControlTarget != nil {
+            return .init(targetID: selectedControlTargetID, direct: false)
+        }
+        #endif
+        guard isSceneActive, selectedControlTarget != nil, !isVoiceActive, !isVoiceStartPending,
+              !isVoiceFinalizing, directBridge.isControlReady ||
+                (phoneIsReachable && hasFreshStatus && remoteStatus.isMacConnected) else { return nil }
+        return .init(targetID: selectedControlTargetID, direct: directBridge.isControlReady)
     }
+    var canSendControl: Bool { controlRoute != nil }
 
-    func selectControlTarget(_ id: String) {
-        guard !isVoiceActive, !isVoiceStartPending else { return }
-        controlGeneration += 1
-        pendingPointer.clear()
-        pendingClickAt = nil
-        selectedControlTargetID = id
+    func clearPendingControls() {
+        controls.reset()
         controlOutcome = nil
         controlFailed = false
     }
 
+    func beginControlMode() {
+        clearPendingControls()
+        if !isVoiceActive && !isAudioModePreparing && !isAudioModeFinishing { audioModeOutcome = nil }
+    }
+
+    func selectControlTarget(_ id: String) {
+        guard !isVoiceActive, !isVoiceStartPending, !isVoiceFinalizing,
+              controlTargets.contains(where: { $0.id == id }) else { return }
+        clearPendingControls()
+        selectedControlTargetID = id
+    }
+
+    func leaveControlSurface() {
+        controls.reset()
+        targetQuery = nil
+    }
+
+    private func reconcileControls() {
+        guard let old = controls.route, old != controlRoute else { return }
+        let interrupted = controls.hasOutstandingInput
+        controls.reset()
+        if interrupted && isSceneActive {
+            controlFailed = true
+            controlOutcome = "连接已变化，未确认的操作不会重发"
+            WatchHaptics.play(.failure)
+        }
+    }
+
     func refreshControlTargets() {
-        guard phoneIsReachable, session.isReachable else { return }
-        session.sendMessage([
-            WatchRemoteProtocol.Key.protocolVersion.rawValue: WatchRemoteProtocol.version,
-            WatchRemoteProtocol.Key.kind.rawValue: WatchRemoteProtocol.Kind.controlTargetList.rawValue
-        ], replyHandler: { [weak self] reply in
-            guard let data = reply["targets"] as? Data,
-                  let targets = try? JSONDecoder().decode([WristControlTarget].self, from: data) else { return }
-            Task { @MainActor in self?.companionControlTargets = targets }
-        }, errorHandler: { _ in })
+        guard isSceneActive, !directBridge.isControlReady else { return }
+        guard phoneIsReachable, session.activationState == .activated, session.isReachable else {
+            targetQuery = nil
+            companionControlTargets = []
+            reconcileControls()
+            return
+        }
+        // Wait for this wake's status. An early empty reply from a sleeping
+        // phone must not occupy the query slot when the live status arrives.
+        guard hasFreshStatus, remoteStatus.isMacConnected, targetQuery == nil,
+              !isVoiceActive, !isAudioModePreparing, !isAudioModeFinishing else { return }
+        let request = watchDiscovery.request()
+        targetQuery = request.query.id
+        targetQueryTimeout = Task { @MainActor [weak self] in
+            do { try await Task.sleep(until: request.query.deadline, clock: .continuous) } catch { return }
+            self?.finishTargetQuery(request, reply: .init([:]))
+        }
+        session.sendMessage(request.message, replyHandler: { [weak self] message in
+            let reply = WristWatchDiscovery.Reply(message)
+            Task { @MainActor in
+                self?.finishTargetQuery(request, reply: reply)
+            }
+        }, errorHandler: { [weak self] _ in
+            Task { @MainActor in
+                self?.finishTargetQuery(request, reply: .init([:]))
+            }
+        })
+    }
+
+    private func finishTargetQuery(_ request: WristWatchDiscovery.Request, reply received: WristWatchDiscovery.Reply) {
+        let now = ContinuousClock.now
+        guard let reply = request.checkedReply(received, pendingID: targetQuery, now: now) else { return }
+        targetQuery = nil
+        guard isSceneActive, !directBridge.isControlReady else { return }
+        guard hasFreshStatus, remoteStatus.isMacConnected, phoneIsReachable,
+              session.activationState == .activated, session.isReachable else {
+            companionControlTargets = []
+            reconcileControls()
+            return
+        }
+        if companionControlTargets != reply.targets { companionControlTargets = reply.targets }
+        let echo = watchDiscovery.receive(reply, for: request, now: now)
+        companionRoundTripMS = reply.reachedMac ? WristLinkTiming.milliseconds(request.query.started.duration(to: now)) : nil
+        reconcileControls()
+        if echo { refreshControlTargets() }
     }
 
     func sendControl(_ action: WristControlCommand.Action, x: Double = 0, y: Double = 0) {
-        guard canSendControl, selectedControlTarget?.actions.contains(action) == true else { return }
-        if !WristControlFlightPolicy.mayStart(action: action, direct: directBridge.isControlReady,
-                                               inFlight: inFlightControlCount, clickWaiting: pendingClickAt != nil) {
-            if action == .pointer && pendingClickAt == nil { pendingPointer.add(x: x, y: y) }
-            if action == .click { pendingClickAt = Date() }
-            return
-        }
-        let command = WristControlCommand(targetID: selectedControlTargetID, action: action, x: x, y: y)
-        let generation = controlGeneration
-        #if DEBUG
-        let startedAt = ProcessInfo.processInfo.systemUptime
-        let latencyDiagnostic = ProcessInfo.processInfo.arguments.contains("--wrist-latency-diagnostic")
-        #endif
-        inFlightControlCount += 1
-        Task { @MainActor in
-            defer {
-                inFlightControlCount -= 1
-                if canSendControl {
-                    let limit = directBridge.isControlReady ? 1 : 3
-                    if pendingClickAt == nil, inFlightControlCount < limit,
-                       let (x, y) = pendingPointer.take() {
-                        sendControl(.pointer, x: x, y: y)
-                    } else if inFlightControlCount == 0, let (x, y) = pendingPointer.take() {
-                        let clickAt = pendingClickAt
-                        pendingClickAt = nil
-                        sendControl(.pointer, x: x, y: y)
-                        pendingClickAt = clickAt
-                    } else if inFlightControlCount == 0, let clickAt = pendingClickAt {
-                        pendingClickAt = nil
-                        let age = Date().timeIntervalSince(clickAt)
-                        if age >= 0, age <= 0.3 { sendControl(.click) }
-                    }
-                } else { pendingPointer.clear(); pendingClickAt = nil }
-            }
-            let receipt: WristControlReceipt
-            do {
-                if directBridge.isControlReady { receipt = try await directBridge.sendControl(command) }
-                else { receipt = try await sendCompanionControl(command) }
-            } catch {
-                #if DEBUG
-                if action == .pointer && latencyDiagnostic { print("WRIST_POINTER error") }
-                #endif
-                pendingPointer.clear()
-                pendingClickAt = nil
-                if generation == controlGeneration {
-                    controlGeneration += 1
-                    controlOutcome = "连接中断或未确认；不会重发"
-                    controlFailed = true
+        guard let route = controlRoute, selectedControlTarget?.actions.contains(action) == true else { return }
+        let command = WristControlCommand(targetID: route.targetID, action: action, x: x, y: y)
+        handleControlDecision(controls.submit(command, via: route))
+    }
+
+    private func handleControlDecision(_ decision: WristControlPipeline.Decision) {
+        switch decision {
+        case .idle, .held, .obsolete: return
+        case .busy, .expired:
+            controlFailed = true
+            controlOutcome = decision == .busy ? "操作太快，本次未发送" : "等待超时，后续操作未发送"
+            WatchHaptics.play(.failure)
+        case let .send(command):
+            guard let route = controls.route else { return }
+            WristControlPipeline.dispatch { [weak self] in
+                guard let self else { return }
+                switch self.controls.prepareForDispatch(command, now: Self.nowEpochMilliseconds) {
+                case .obsolete:
+                    return
+                case .expired:
+                    self.controlOutcome = "操作超时，未发送"
+                    self.controlFailed = true
                     WatchHaptics.play(.failure)
+                case .ready:
+                    guard self.controlRoute == route else { self.reconcileControls(); return }
+                    await self.dispatchControl(command, via: route)
                 }
-                return
             }
-            guard generation == controlGeneration else { return }
-            #if DEBUG
-            if action == .pointer && latencyDiagnostic {
-                let elapsed = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
-                print("WRIST_POINTER rtt_ms=\(elapsed) accepted=\(receipt.accepted)")
-            }
-            #endif
-            if action != .pointer || !receipt.accepted || controlFailed {
-                controlOutcome = receipt.detail
-                controlFailed = !receipt.accepted
-            }
-            if !receipt.accepted { pendingPointer.clear(); pendingClickAt = nil }
-            if action != .pointer && action != .scroll { WatchHaptics.play(receipt.accepted ? .click : .failure) }
         }
     }
 
+    private func dispatchControl(_ command: WristControlCommand, via route: WristControlPipeline.Route) async {
+        #if DEBUG
+        let started = ProcessInfo.processInfo.systemUptime
+        let trace = command.action == .pointer && ProcessInfo.processInfo.arguments.contains("--wrist-latency-diagnostic")
+        #endif
+        #if DEBUG && targetEnvironment(simulator)
+        if let fixture = controlFixture {
+            let receipt = fixture.receive(command)
+            companionControlTargets = fixture.targets
+            controlOutcome = receipt.detail
+            controlFailed = !receipt.accepted
+            handleControlDecision(controls.complete(id: command.id, accepted: receipt.accepted,
+                                                    now: Self.nowEpochMilliseconds))
+            return
+        }
+        #endif
+        let receipt: WristControlReceipt
+        do {
+            if route.direct { receipt = try await directBridge.sendControl(command) }
+            else { receipt = try await sendCompanionControl(command) }
+        } catch {
+            #if DEBUG
+            if trace { print("WRIST_POINTER error") }
+            #endif
+            guard controls.owns(command.id) else { return }
+            controls.reset()
+            controlOutcome = "连接中断或未确认，不会重发"
+            controlFailed = true
+            WatchHaptics.play(.failure)
+            return
+        }
+        guard controls.owns(command.id) else { return }
+        guard controlRoute == route else { reconcileControls(); return }
+        #if DEBUG
+        if trace {
+            let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+            print("WRIST_POINTER rtt_ms=\(elapsed) accepted=\(receipt.accepted)")
+        }
+        #endif
+        let next = controls.complete(id: command.id, accepted: receipt.accepted,
+                                     now: Int64(Date().timeIntervalSince1970 * 1_000))
+        if command.action != .pointer || !receipt.accepted || controlFailed {
+            controlOutcome = receipt.detail
+            controlFailed = !receipt.accepted
+        }
+        if command.action != .pointer && command.action != .scroll {
+            WatchHaptics.play(receipt.accepted ? .click : .failure)
+        }
+        handleControlDecision(next)
+        if !route.direct, command.targetID.hasPrefix("reading-") { refreshControlTargets() }
+    }
+
     private func sendCompanionControl(_ command: WristControlCommand) async throws -> WristControlReceipt {
-        guard session.isReachable else { throw WristDirectBridgeClientError.notReady }
-        let data = try JSONEncoder().encode(command)
+        try await sendCompanionRequest(id: command.id, message: [
+            WatchRemoteProtocol.Key.protocolVersion.rawValue: WatchRemoteProtocol.version,
+            WatchRemoteProtocol.Key.kind.rawValue: WatchRemoteProtocol.Kind.controlCenter.rawValue,
+            "control": try JSONEncoder().encode(command)
+        ])
+    }
+
+    private func sendCompanionRequest(id: UUID, message: [String: Any]) async throws -> WristControlReceipt {
+        guard session.activationState == .activated, session.isReachable else { throw WristDirectBridgeClientError.notReady }
         return try await withCheckedThrowingContinuation { continuation in
-            session.sendMessage([
-                WatchRemoteProtocol.Key.protocolVersion.rawValue: WatchRemoteProtocol.version,
-                WatchRemoteProtocol.Key.kind.rawValue: WatchRemoteProtocol.Kind.controlCenter.rawValue,
-                "control": data
-            ], replyHandler: { reply in
-                guard let data = reply["receipt"] as? Data,
-                      let receipt = try? JSONDecoder().decode(WristControlReceipt.self, from: data),
-                      receipt.id == command.id else {
-                    continuation.resume(throwing: WristDirectBridgeClientError.operationUnconfirmed); return
+            let result = WristControlReply(id: id, continuation: continuation)
+            session.sendMessage(message, replyHandler: { reply in
+                let receipt = (reply["receipt"] as? Data).flatMap { data -> WristControlReceipt? in
+                    guard data.count <= 2_048 else { return nil }
+                    return try? JSONDecoder().decode(WristControlReceipt.self, from: data)
                 }
-                continuation.resume(returning: receipt)
-            }, errorHandler: { continuation.resume(throwing: $0) })
+                Task { @MainActor in result.resolve(receipt) }
+            }, errorHandler: { _ in Task { @MainActor in result.resolve(nil) } })
         }
     }
 
@@ -343,7 +442,12 @@ final class WatchSessionController: NSObject, ObservableObject {
     @Published private(set) var phoneIsReachable = false
     @Published private(set) var remoteStatus: WatchRemoteStatus
     @Published private(set) var favorites: [WatchRemoteCommand]
-    @Published private(set) var isVoiceActive = false
+    private(set) var voiceBeganAt: Date?
+    @Published private(set) var isVoiceActive = false {
+        didSet {
+            if isVoiceActive != oldValue { voiceBeganAt = isVoiceActive ? Date() : nil }
+        }
+    }
     @Published private(set) var isVoiceStartPending = false
     @Published private(set) var hasFreshStatus = false
     @Published private(set) var issueText: String?
@@ -359,38 +463,64 @@ final class WatchSessionController: NSObject, ObservableObject {
     @Published private(set) var isCodexReplySubmitting = false
     @Published private(set) var connectionPath: WatchRemoteConnectionPath = .offline
     @Published private(set) var directBridgeEnabled = true
-    @Published private(set) var directButtonOutcome: String?
+    enum ButtonFeedback: Equatable {
+        case waiting, executed, issue(String), simulated(String)
+        var summary: String {
+            switch self {
+            case .waiting: return "确认中"
+            case .executed: return "已执行"
+            case .issue: return "请检查"
+            case .simulated: return "模拟"
+            }
+        }
+        var detail: String {
+            switch self {
+            case .waiting: return "等待 Mac 确认"
+            case .executed: return "Mac 已执行"
+            case let .issue(detail), let .simulated(detail): return detail
+            }
+        }
+    }
+    @Published private(set) var buttonFeedback: ButtonFeedback?
+    @Published private(set) var feedbackCommand: WatchRemoteCommand?
+    var remoteButtonOutcome: String? { buttonFeedback?.detail }
 
     private let directBridge = WristDirectBridgeClient()
     private var directConfiguration: WristDirectBridgeConfiguration?
-    private var directGestureResolver = WristInternetButtonGestureResolver()
-    private var directHeldCommands: [WatchRemoteCommand: Int] = [:]
-    private var directSingleClickTasks: [WatchRemoteCommand: Task<Void, Never>] = [:]
-    private var directLongPressTasks: [WatchRemoteCommand: Task<Void, Never>] = [:]
-    private var directSendTasks: [UUID: Task<Void, Never>] = [:]
-    private var directGestureGeneration: UInt64 = 0
+    private lazy var directGestures = makeGestureSession(.direct)
+    private lazy var companionGestures = makeGestureSession(.companion)
+    private var buttonSends: [UUID: (route: ButtonRoute, task: Task<Void, Never>)] = [:]
+    private var latestButtonRequest: UUID?
+    #if DEBUG && targetEnvironment(simulator)
+    private var fixtureReceiptCount = 0
+    private let isButtonFixture = WatchSessionController.presentationFixtureRequested
+        && ProcessInfo.processInfo.arguments.contains("--button-deck-fixture")
+    #else
+    private var isButtonFixture: Bool { false }
+    #endif
     private var companionGestureBarrierUntil = Date.distantPast
     private static let directConfigurationKey = "WristRemote.directBridge.configuration.v1"
     private static let directDisabledKey = "WristRemote.directBridge.userDisabled.v1"
     private static let directRevokedIdentityKey = "WristRemote.directBridge.revokedIdentity.v1"
 
     private let session: WCSession
-    private let audioCapture: WatchAudioCapture
+    private let audioCapture: any WatchVoiceInput
+    private let voiceTransport: any WatchVoiceTransport
     private let audioMailbox = WatchRemoteAudioMailbox()
     private var heldCommandRevisions: [WatchRemoteCommand: Int] = [:]
     private var heldCommandUsesInternet: [WatchRemoteCommand: Bool] = [:]
-    private var voiceGestureIsHeld = false
+    @Published private var voiceGestureIsHeld = false
     private var voiceRequestID: UInt64 = 0
     private var voiceStartTimeoutTask: Task<Void, Never>?
     private var voiceDurationLimitTask: Task<Void, Never>?
     private var voiceStartHandshake = WatchRemoteVoiceStartHandshake()
     private var statusRequestTimeoutTask: Task<Void, Never>?
-    private var statusHandshake = WatchRemoteStatusHandshake()
+    @Published private var statusHandshake = WatchRemoteStatusHandshake()
     private var voiceStreamID: UUID?
     private var voiceProfileRevision: Int?
     private var nextAudioSequence: UInt64 = 0
     private var audioAckTracker = WatchRemoteAudioAckTracker()
-    private var isVoiceFinalizing = false
+    @Published private var isVoiceFinalizing = false
     private var voiceFinalAckTimeoutTask: Task<Void, Never>?
     private var voiceOutcomeTimeoutTask: Task<Void, Never>?
     private var voiceIntent: WatchVoiceIntent = .foregroundDictation
@@ -398,7 +528,7 @@ final class WatchSessionController: NSObject, ObservableObject {
     private var isIndependentAudioMode: Bool { voiceIntent == .recording || voiceIntent == .wirelessMicrophone || voiceIntent == .codexNativeDictation }
     private var voiceCodexTaskIdentity: WatchCodexTaskIdentity?
     private var voiceCodexConversationTarget: WatchCodexConversationTarget?
-    private var awaitingVoiceOutcomeSessionID: String? {
+    @Published private var awaitingVoiceOutcomeSessionID: String? {
         didSet {
             if awaitingVoiceOutcomeSessionID == nil {
                 awaitingVoiceOutcomeUsesInternet = false
@@ -484,13 +614,43 @@ final class WatchSessionController: NSObject, ObservableObject {
         initialFavorites: [WatchRemoteCommand]? = nil
     ) {
         self.session = session
-        self.audioCapture = audioCapture
         remoteStatus = initialStatus
+        #if DEBUG && targetEnvironment(simulator)
+        if Self.presentationFixtureRequested, ProcessInfo.processInfo.arguments.contains("--voice-packets-fixture") {
+            let voice = WatchVoiceFixture()
+            self.audioCapture = voice
+            self.voiceTransport = voice
+            favorites = WatchRemoteCommand.defaultFavorites
+            super.init()
+            let sandbox = WatchControlFixture()
+            controlFixture = sandbox
+            companionControlTargets = sandbox.targets
+            activationState = .activated
+            phoneIsReachable = true
+            hasFreshStatus = true
+            remoteStatus = .init(isMacConnected: true, macName: "模拟 Mac", voiceOwner: .none,
+                                 detail: nil, buttonTitles: [:], isActionProfileReady: true, profileRevision: 1)
+            voice.onOutcome = { [weak self] in self?.applyVoiceOutcome($0) }
+            voice.onRelease = { [weak self] in self?.setVoiceOwner(.none, usesInternet: false) }
+            voice.onConnectionChange = { [weak self] in self?.hasFreshStatus = $0 }
+            return
+        }
+        #endif
+        self.audioCapture = audioCapture
+        self.voiceTransport = WatchPhoneVoiceTransport(session: session)
         #if DEBUG && targetEnvironment(simulator)
         if Self.presentationFixtureRequested {
             favorites = WatchRemoteCommand.defaultFavorites
             super.init()
-            loadPresentationFixture()
+            if ProcessInfo.processInfo.arguments.contains("--connecting-fixture") {
+                activationState = .activated
+                phoneIsReachable = true
+                _ = statusHandshake.begin()
+            } else if ProcessInfo.processInfo.arguments.contains("--control-actions-fixture") {
+                let sandbox = WatchControlFixture()
+                controlFixture = sandbox
+                companionControlTargets = sandbox.targets
+            } else if !ProcessInfo.processInfo.arguments.contains("--empty-catalog-fixture") { loadPresentationFixture() }
             return
         }
         #endif
@@ -523,7 +683,12 @@ final class WatchSessionController: NSObject, ObservableObject {
         directBridge.onChange = { [weak self] in
             guard let self else { return }
             objectWillChange.send()
-            if !directBridge.isReady { cancelDirectButtonGestures() }
+            if directBridge.isControlReady {
+                targetQuery = nil
+                if !companionControlTargets.isEmpty { companionControlTargets = [] }
+            }
+            reconcileControls()
+            if !directBridge.isReady { cancelButtonRoute(.direct) }
             reconcilePreferredConnectionPathIfIdle()
         }
         restoreCodexConversationSelectionOperations()
@@ -567,7 +732,7 @@ final class WatchSessionController: NSObject, ObservableObject {
 
     private var canSendVoiceStopForCurrentPath: Bool {
         if voiceUsesInternet { return internetClient != nil }
-        return session.activationState == .activated && session.isReachable
+        return voiceTransport.isAvailable
     }
 
     var canStartVoice: Bool {
@@ -668,7 +833,7 @@ final class WatchSessionController: NSObject, ObservableObject {
         if !phoneIsReachable { return "iPhone 未连接" }
         if !hasFreshStatus { return "正在同步私有连接" }
         if !remoteStatus.isMacConnected { return "Mac 私有通道未连接" }
-        if !remoteStatus.isActionProfileReady { return "Mac Bridge 未就绪" }
+        if !remoteStatus.isActionProfileReady { return "Mac 按键未同步" }
         return "Codex 私有通道暂不可用"
     }
 
@@ -722,13 +887,13 @@ final class WatchSessionController: NSObject, ObservableObject {
         if !phoneIsReachable, internetProvisioning == nil { return "iPhone 未连接" }
         if !hasFreshStatus { return "正在同步实时状态" }
         if !remoteStatus.isMacConnected { return "Mac 未连接" }
-        if !remoteStatus.isActionProfileReady { return "独立映射未就绪" }
+        if !remoteStatus.isActionProfileReady { return "按键尚未同步" }
         return "暂时离线"
     }
 
     var statusDetail: String {
         if directBridge.isReady, !localIsReady, !internetIsReady {
-            return directButtonOutcome ?? "按键已直连；语音仍需 iPhone 私有链路"
+            return remoteButtonOutcome ?? "按键已直连；语音仍需 iPhone 私有链路"
         }
         if let issueText { return issueText }
         if let detail = effectiveRemoteStatus.detail, !detail.isEmpty {
@@ -738,43 +903,48 @@ final class WatchSessionController: NSObject, ObservableObject {
     }
 
     func title(for command: WatchRemoteCommand) -> String? {
-        if directBridge.isReady, let snapshot = directBridge.snapshot,
-           let binding = snapshot.profile.bindings[command.wireButtonID]?["singleClick"] {
-            switch binding.action {
-            case .disabled: return "未设置"
-            case .escape: return "Escape"
-            case .returnKey: return "确认"
-            case .commandReturn: return "⌘Return"
-            case .shiftReturn: return "⇧Return"
-            case .commandCopy: return "复制"
-            case .commandPaste: return "粘贴"
-            case .commandQuit: return "退出 App"
-            case .arrowUp: return "上"
-            case .arrowDown: return "下"
-            case .arrowLeft: return "左"
-            case .arrowRight: return "右"
-            case .deleteBackward: return "退格"
-            case .showDesktop: return "桌面"
-            case .contextMenu: return "菜单"
-            case .appSwitcher: return "切换 App"
-            case .volumeUp: return "音量加"
-            case .volumeDown: return "音量减"
-            case .volumeMute: return "静音"
-            case .playPause: return "播放/暂停"
-            case .previousCommandLeft: return "上一个"
-            case .nextCommandRight: return "下一个"
-            case .openCustomApplication:
-                return binding.applicationProfileID.flatMap { snapshot.applicationTitles[$0] } ?? "自定义 App"
-            case .customShortcut:
-                guard let shortcut = binding.shortcut else { return "快捷键" }
-                let flags = shortcut.modifierFlagsRawValue
-                let modifiers = [(UInt(1 << 18), "⌃"), (UInt(1 << 19), "⌥"),
-                                 (UInt(1 << 17), "⇧"), (UInt(1 << 20), "⌘")]
-                    .filter { flags & $0.0 != 0 }.map { $0.1 }.joined()
-                return modifiers + shortcut.keyLabel
+        if directBridge.isReady, let snapshot = directBridge.snapshot {
+            return snapshot.profile.buttonTitle(for: command.wireButtonID) { binding in
+                directActionTitle(binding, applications: snapshot.applicationTitles)
             }
         }
         return effectiveRemoteStatus.buttonTitles[command]
+    }
+
+    private func directActionTitle(_ binding: WatchActionBindingWire, applications: [String: String]) -> String {
+        switch binding.action {
+        case .disabled: return "未设置"
+        case .escape: return "Escape"
+        case .returnKey: return "确认"
+        case .commandReturn: return "⌘Return"
+        case .shiftReturn: return "⇧Return"
+        case .commandCopy: return "复制"
+        case .commandPaste: return "粘贴"
+        case .commandQuit: return "退出 App"
+        case .arrowUp: return "上"
+        case .arrowDown: return "下"
+        case .arrowLeft: return "左"
+        case .arrowRight: return "右"
+        case .deleteBackward: return "退格"
+        case .showDesktop: return "桌面"
+        case .contextMenu: return "菜单"
+        case .appSwitcher: return "切换 App"
+        case .volumeUp: return "音量加"
+        case .volumeDown: return "音量减"
+        case .volumeMute: return "静音"
+        case .playPause: return "播放/暂停"
+        case .previousCommandLeft: return "上一个"
+        case .nextCommandRight: return "下一个"
+        case .openCustomApplication:
+            return binding.applicationProfileID.flatMap { applications[$0] } ?? "自定义 App"
+        case .customShortcut:
+            guard let shortcut = binding.shortcut else { return "快捷键" }
+            let flags = shortcut.modifierFlagsRawValue
+            let modifiers = [(UInt(1 << 18), "⌃"), (UInt(1 << 19), "⌥"),
+                             (UInt(1 << 17), "⇧"), (UInt(1 << 20), "⌘")]
+                .filter { flags & $0.0 != 0 }.map { $0.1 }.joined()
+            return modifiers + shortcut.keyLabel
+        }
     }
 
     func start() {
@@ -786,11 +956,6 @@ final class WatchSessionController: NSObject, ObservableObject {
             hasStarted = true
             invalidateLiveStatus()
             applyApplicationContext(session.receivedApplicationContext)
-            Task {
-                _ = try? await notificationCenter.requestAuthorization(
-                    options: [.alert, .sound]
-                )
-            }
         }
 
         refreshReachability()
@@ -808,6 +973,9 @@ final class WatchSessionController: NSObject, ObservableObject {
     }
 
     func sceneDidBecomeActive() {
+        #if DEBUG && targetEnvironment(simulator)
+        if let controlFixture { companionControlTargets = controlFixture.targets }
+        #endif
         guard !Self.presentationFixtureRequested else { return }
         isSceneActive = true
         directBridge.setSceneActive(true)
@@ -832,13 +1000,15 @@ final class WatchSessionController: NSObject, ObservableObject {
     }
 
     func sceneDidBecomeInactive() {
-        controlGeneration += 1
-        pendingPointer.clear()
-        pendingClickAt = nil
+        clearPendingControls()
+        targetQuery = nil
         companionControlTargets = []
-        guard !Self.presentationFixtureRequested else { return }
+        if Self.presentationFixtureRequested {
+            cancelButtonRoute(.companion)
+            return
+        }
         isSceneActive = false
-        cancelDirectButtonGestures()
+        cancelButtonRoute(.direct)
         directBridge.setSceneActive(false)
         codexCatalogStartupGate.cancel()
         cancelHealthyStatusRefresh()
@@ -866,32 +1036,32 @@ final class WatchSessionController: NSObject, ObservableObject {
         }
         guard statusHandshake.pendingRequestID == nil else { return }
 
-        let requestID = statusHandshake.begin()
+        let keepingLiveRoute = preservingCurrentStatus && hasFreshStatus && remoteStatus.isMacConnected
+        let timeout = WatchConnectivityRecoveryPolicy.statusReplyTimeout(keepingLiveRoute: keepingLiveRoute)
+        let query = WristWatchQuery(timeout: timeout)
+        let requestID = statusHandshake.begin(requestID: query.id)
         if !preservingCurrentStatus { hasFreshStatus = false }
         statusRequestTimeoutTask?.cancel()
         statusRequestTimeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(6))
-            guard let self,
-                  !Task.isCancelled,
-                  statusHandshake.pendingRequestID == requestID
-            else { return }
-            invalidateLiveStatus()
-            issueText = "iPhone 未返回实时连接状态"
-            invalidateCodexConversationRouteState(detail: "iPhone 未返回 Codex 私有连接状态")
-            requestInternetStatus()
-            scheduleStatusRetryIfNeeded()
+            do { try await Task.sleep(until: query.deadline, clock: .continuous) } catch { return }
+            self?.expireStatusRequest(requestID)
         }
 
         session.sendMessage(
             WatchRemoteProtocol.requestStatusMessage(requestID: requestID),
             replyHandler: { [weak self] reply in
                 Task { @MainActor in
-                    guard let self,
-                          let status = self.statusHandshake.acceptReply(reply)
-                    else { return }
+                    guard let self else { return }
+                    switch query.state(pendingID: self.statusHandshake.pendingRequestID) {
+                    case .superseded: return
+                    case .expired:
+                        self.expireStatusRequest(requestID)
+                        return
+                    case .current: break
+                    }
+                    guard let status = self.statusHandshake.acceptReply(reply) else { return }
                     self.statusRequestTimeoutTask?.cancel()
                     self.statusRequestTimeoutTask = nil
-                    self.hasFreshStatus = self.statusHandshake.hasFreshStatus
                     self.issueText = nil
                     self.applyFreshStatus(status)
                 }
@@ -910,6 +1080,17 @@ final class WatchSessionController: NSObject, ObservableObject {
         )
     }
 
+    private func expireStatusRequest(_ requestID: UUID) {
+        guard statusHandshake.pendingRequestID == requestID else { return }
+        statusRequestTimeoutTask?.cancel()
+        statusRequestTimeoutTask = nil
+        invalidateLiveStatus()
+        issueText = "iPhone 未返回实时连接状态"
+        invalidateCodexConversationRouteState(detail: "iPhone 未返回 Codex 私有连接状态")
+        requestInternetStatus()
+        scheduleStatusRetryIfNeeded()
+    }
+
     var directBridgeStatusText: String {
         if !directBridgeEnabled { return "直连已关闭" }
         guard directConfiguration != nil else { return "等待 iPhone 同步 Mac" }
@@ -924,8 +1105,12 @@ final class WatchSessionController: NSObject, ObservableObject {
     }
 
     var remoteConnectionPathText: String {
+        #if DEBUG && targetEnvironment(simulator)
+        if controlFixture != nil { return "模拟控制" }
+        #endif
+        if isButtonFixture { return "模拟按键" }
         if directBridge.isControlReady { return "直连 Mac" }
-        if localIsReady { return "经 iPhone" }
+        if phoneIsReachable && hasFreshStatus && remoteStatus.isMacConnected { return "经 iPhone" }
         if internetIsReady { return "公网 Relay" }
         return "离线"
     }
@@ -937,19 +1122,36 @@ final class WatchSessionController: NSObject, ObservableObject {
     }
 
     func setDirectBridgeEnabled(_ enabled: Bool) {
+        guard !Self.presentationFixtureRequested else { return }
         directBridgeEnabled = enabled
         UserDefaults.standard.set(!enabled, forKey: Self.directDisabledKey)
         if enabled {
             UserDefaults.standard.removeObject(forKey: Self.directRevokedIdentityKey)
         }
-        cancelDirectButtonGestures()
+        cancelButtonRoute(.direct)
         directBridge.configure(enabled ? directConfiguration : nil)
         if enabled { directBridge.reconnect() }
     }
 
+    var controlConnectionText: String {
+        if canSendControl { return remoteConnectionPathText }
+        if activationRequestInFlight { return "正在连接 iPhone" }
+        if phoneIsReachable, statusHandshake.pendingRequestID != nil { return "正在连接 Mac" }
+        if targetQuery != nil, hasFreshStatus, remoteStatus.isMacConnected { return "正在读取设备" }
+        return "未连接"
+    }
+
+    var targetDiscoveryHint: String {
+        if !phoneIsReachable { return "请在配对的 iPhone 上打开「智表」。" }
+        if !hasFreshStatus { return "正在等 iPhone 回应，请让手机和手表靠近。" }
+        if !remoteStatus.isMacConnected { return "iPhone 已连接。请打开 Mac 上的「智表」，检查两端网络。" }
+        return "已连到 Mac，正在读取可用设备。"
+    }
+
     func reconnectRemoteControl() {
-        if directBridgeEnabled { directBridge.reconnect() }
-        requestStatus()
+        if directBridgeEnabled, !directBridge.isControlReady { directBridge.reconnect() }
+        requestStatus(preservingCurrentStatus: true)
+        refreshControlTargets()
     }
 
     private func restoreDirectBridgeConfiguration() {
@@ -972,13 +1174,13 @@ final class WatchSessionController: NSObject, ObservableObject {
                 defaults.set(key, forKey: Self.directRevokedIdentityKey)
                 directBridgeEnabled = false
             }
-            cancelDirectButtonGestures()
+            cancelButtonRoute(.direct)
             directBridge.configure(nil)
             return
         }
         guard let encoded = context["wristDirectBridgeConfiguration"] as? String else { return }
         guard let configuration = try? WristDirectBridgeConfiguration.decodeBase64(encoded) else {
-            cancelDirectButtonGestures()
+            cancelButtonRoute(.direct)
             directBridgeEnabled = false
             directBridge.configure(nil)
             issueText = "Mac 直连配置无效，请重新同步 iPhone"
@@ -990,124 +1192,152 @@ final class WatchSessionController: NSObject, ObservableObject {
         let revokedIdentity = defaults.string(forKey: Self.directRevokedIdentityKey)
         directBridgeEnabled = !defaults.bool(forKey: Self.directDisabledKey)
             && revokedIdentity != configuration.serverIdentityPublicKey
-        if previous != configuration { cancelDirectButtonGestures() }
+        if previous != configuration { cancelButtonRoute(.direct) }
         directBridge.configure(directBridgeEnabled ? configuration : nil)
     }
 
-    private func setDirectButton(_ command: WatchRemoteCommand, isPressed: Bool) {
-        if isPressed {
-            guard directBridge.isReady, let snapshot = directBridge.snapshot,
-                  directHeldCommands[command] == nil else { return }
-            let revision = directGestureResolver.pendingRevision(for: command) ?? snapshot.revision
-            guard revision == snapshot.revision else {
-                cancelDirectButtonGestures()
-                return
-            }
-            let triggers = snapshot.triggers(for: command)
-            guard let outcome = directGestureResolver.press(
-                command, profileRevision: revision,
-                recognizesDoubleClick: triggers.contains(.doubleClick),
-                recognizesLongPress: triggers.contains(.longPress)
-            ) else { return }
-            directButtonOutcome = nil
-            directHeldCommands[command] = revision
-            connectionPath = .direct
-            // This haptic means touch-down, never successful execution.
-            WatchHaptics.play(.click)
-            if outcome.shouldCancelSingleClick {
-                directSingleClickTasks.removeValue(forKey: command)?.cancel()
-            }
-            if outcome.shouldScheduleLongPress {
-                scheduleDirectGestureCommit(command, revision: revision, longPress: true)
-            }
-        } else {
-            guard let revision = directHeldCommands.removeValue(forKey: command) else { return }
-            directLongPressTasks.removeValue(forKey: command)?.cancel()
-            switch directGestureResolver.release(command, profileRevision: revision) {
-            case .some(.none), nil: break
-            case .some(.scheduleSingleClick):
-                scheduleDirectGestureCommit(command, revision: revision, longPress: false)
-            case let .some(.commit(trigger)):
-                sendDirectButton(command, trigger: trigger, revision: revision)
-            }
-            reconcilePreferredConnectionPathIfIdle()
+    private enum ButtonRoute { case direct, companion }
+
+    private func makeGestureSession(_ route: ButtonRoute) -> WristResolvedButtonGestures {
+        WristResolvedButtonGestures(onIdle: { [weak self] in
+            self?.reconcilePreferredConnectionPathIfIdle()
+        }) { [weak self] command, trigger, revision in
+            self?.commitButton(command, trigger: trigger, revision: revision, route: route)
         }
     }
 
-    private func scheduleDirectGestureCommit(
-        _ command: WatchRemoteCommand, revision: Int, longPress: Bool
-    ) {
-        let expectedGeneration = directGestureGeneration
-        let task = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(longPress
-                ? WristInternetButtonGesturePolicy.longPressCommitDelayMilliseconds
-                : WristInternetButtonGesturePolicy.doubleClickCommitDelayMilliseconds))
-            guard let self, !Task.isCancelled, expectedGeneration == directGestureGeneration else { return }
-            if longPress { directLongPressTasks[command] = nil }
-            else { directSingleClickTasks[command] = nil }
-            let trigger = longPress
-                ? directGestureResolver.longPressTimedOut(command, profileRevision: revision)
-                : directGestureResolver.singleClickTimedOut(command, profileRevision: revision)
-            if let trigger { sendDirectButton(command, trigger: trigger, revision: revision) }
-            reconcilePreferredConnectionPathIfIdle()
+    private func gestures(for route: ButtonRoute) -> WristResolvedButtonGestures {
+        route == .direct ? directGestures : companionGestures
+    }
+
+    private func buttonRoute(_ command: WatchRemoteCommand) -> ButtonRoute? {
+        if directGestures.owns(command) { return .direct }
+        if companionGestures.owns(command) { return .companion }
+        guard !hasPendingInternetButtonInteraction, heldCommandRevisions.isEmpty,
+              Date() >= companionGestureBarrierUntil else { return nil }
+        if directBridge.isReady, companionGestures.isIdle { return .direct }
+        if directGestures.isIdle, (localIsReady && remoteStatus.buttonCapabilities != nil) || isButtonFixture {
+            return .companion
         }
-        if longPress {
-            directLongPressTasks.removeValue(forKey: command)?.cancel()
-            directLongPressTasks[command] = task
-        } else {
-            directSingleClickTasks.removeValue(forKey: command)?.cancel()
-            directSingleClickTasks[command] = task
+        return nil
+    }
+
+    private func buttonMapping(_ command: WatchRemoteCommand, route: ButtonRoute)
+        -> (revision: Int, triggers: Set<WristInternetRelayButtonTrigger>)? {
+        switch route {
+        case .direct:
+            guard directBridge.isReady, let snapshot = directBridge.snapshot else { return nil }
+            return (snapshot.revision, snapshot.triggers(for: command))
+        case .companion:
+            if isButtonFixture { return (1, Set(WristInternetRelayButtonTrigger.allCases)) }
+            guard localIsReady, let capabilities = remoteStatus.buttonCapabilities,
+                  capabilities.revision == remoteStatus.profileRevision else { return nil }
+            return (capabilities.revision, capabilities.triggers(for: command))
         }
     }
 
-    private func sendDirectButton(
-        _ command: WatchRemoteCommand, trigger: WristInternetRelayButtonTrigger, revision: Int
+    func buttonTriggers(_ command: WatchRemoteCommand) -> Set<WristInternetRelayButtonTrigger> {
+        if let route = buttonRoute(command) { return buttonMapping(command, route: route)?.triggers ?? [] }
+        if localIsReady { return remoteStatus.buttonCapabilities?.triggers(for: command) ?? [.singleClick] }
+        if internetIsReady { return internetButtonTriggers[command] ?? [] }
+        return []
+    }
+
+    private func setResolvedButton(_ command: WatchRemoteCommand, pressed: Bool, route: ButtonRoute) {
+        let gestures = gestures(for: route)
+        guard pressed else { gestures.release(command); return }
+        guard let mapping = buttonMapping(command, route: route),
+              gestures.press(command, revision: mapping.revision, enabled: mapping.triggers) else { return }
+        latestButtonRequest = nil
+        feedbackCommand = command
+        buttonFeedback = nil
+        issueText = nil
+        connectionPath = route == .direct ? .direct : .local
+        WatchHaptics.play(.click)
+    }
+
+    private func commitButton(
+        _ command: WatchRemoteCommand, trigger: WristInternetRelayButtonTrigger, revision: Int, route: ButtonRoute
     ) {
-        guard directBridge.isReady, directSendTasks.count < 6 else {
-            directButtonOutcome = "连接未就绪或繁忙，本次未发送"
+        feedbackCommand = command
+        guard let mapping = buttonMapping(command, route: route), mapping.revision == revision,
+              mapping.triggers.contains(trigger), buttonSends.count < 6 else {
+            buttonFeedback = .issue("连接或映射已变化，或操作繁忙，本次未发送")
+            WatchHaptics.play(.failure)
             return
         }
-        let id = UUID()
-        let expectedGeneration = directGestureGeneration
-        let issued = Self.nowEpochMilliseconds
-        directButtonOutcome = "等待 Mac 确认"
-        directSendTasks[id] = Task { @MainActor [weak self] in
-            guard let self else { return }
+        let request = WristButtonCommit(id: UUID(), command: command, trigger: trigger,
+                                        revision: revision, issuedAt: Self.nowEpochMilliseconds)
+        #if DEBUG && targetEnvironment(simulator)
+        if isButtonFixture {
+            fixtureReceiptCount += 1
+            buttonFeedback = .simulated("模拟回执 \(fixtureReceiptCount)，\(command.rawValue)，\(trigger.rawValue)")
+            return
+        }
+        #endif
+        guard isSceneActive, !Self.presentationFixtureRequested else { return }
+        latestButtonRequest = request.id
+        buttonFeedback = .waiting
+        let task = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
             defer {
-                directSendTasks[id] = nil
+                buttonSends[request.id] = nil
                 reconcilePreferredConnectionPathIfIdle()
             }
             do {
-                _ = try await directBridge.sendButton(
-                    command: command, trigger: trigger, profileRevision: revision,
-                    issuedAtEpochMilliseconds: issued
-                )
-                guard !Task.isCancelled, expectedGeneration == directGestureGeneration else { return }
-                directButtonOutcome = "Mac 已执行"
-                WatchHaptics.play(.success)
-            } catch is CancellationError {
-                return
+                let receipt: WristControlReceipt
+                switch route {
+                case .direct:
+                    _ = try await directBridge.sendButton(
+                        command: command, trigger: trigger, profileRevision: revision,
+                        issuedAtEpochMilliseconds: request.issuedAt
+                    )
+                    receipt = .init(id: request.id, accepted: true, detail: "Mac 已执行")
+                case .companion:
+                    guard localIsReady, remoteStatus.buttonCapabilities?.revision == revision else {
+                        throw WristDirectBridgeClientError.notReady
+                    }
+                    receipt = try await sendCompanionRequest(id: request.id, message: request.message())
+                }
+                guard !Task.isCancelled, latestButtonRequest == request.id else { return }
+                buttonFeedback = receipt.accepted ? .executed : .issue(receipt.detail)
+                WatchHaptics.play(receipt.accepted ? .success : .failure)
             } catch {
-                guard expectedGeneration == directGestureGeneration else { return }
-                directButtonOutcome = error.localizedDescription
+                guard !Task.isCancelled, latestButtonRequest == request.id else { return }
+                buttonFeedback = .issue(error.localizedDescription)
                 WatchHaptics.play(.failure)
+            }
+        }
+        buttonSends[request.id] = (route, task)
+    }
+
+    private func cancelButtonRoute(_ route: ButtonRoute) {
+        gestures(for: route).reset()
+        for (id, work) in buttonSends where work.route == route {
+            work.task.cancel()
+            buttonSends[id] = nil
+            if latestButtonRequest == id {
+                latestButtonRequest = nil
+                buttonFeedback = .issue("执行结果未确认，不会自动重发")
             }
         }
     }
 
-    private func cancelDirectButtonGestures() {
-        directGestureGeneration &+= 1
-        if !directSendTasks.isEmpty {
-            directButtonOutcome = "执行结果未确认；不会自动重发"
+    func cancelButton(_ command: WatchRemoteCommand) {
+        directGestures.cancel(command)
+        companionGestures.cancel(command)
+        if internetButtonGestureResolver.pendingRevision(for: command) != nil {
+            internetLongPressCommitTasks.removeValue(forKey: command)?.cancel()
+            internetSingleClickCommitTasks.removeValue(forKey: command)?.cancel()
+            internetButtonGestureResolver.cancel(command)
+            heldCommandRevisions[command] = nil
+            heldCommandUsesInternet[command] = nil
+        } else if heldCommandRevisions[command] != nil {
+            // A legacy companion was already sent a raw press. It needs a
+            // matching release to avoid holding the key after navigation.
+            setButton(command, isPressed: false)
         }
-        directHeldCommands.removeAll()
-        directGestureResolver.reset()
-        directSingleClickTasks.values.forEach { $0.cancel() }
-        directLongPressTasks.values.forEach { $0.cancel() }
-        directSendTasks.values.forEach { $0.cancel() }
-        directSingleClickTasks.removeAll()
-        directLongPressTasks.removeAll()
-        directSendTasks.removeAll()
+        reconcilePreferredConnectionPathIfIdle()
     }
 
     private func requestInternetStatus() {
@@ -1225,14 +1455,9 @@ final class WatchSessionController: NSObject, ObservableObject {
     }
 
     func setButton(_ command: WatchRemoteCommand, isPressed: Bool) {
-        // Freeze an entire direct gesture (including double-click waiting) to
-        // its original route. Never fall back after an ambiguous HTTP result.
-        if directHeldCommands[command] != nil
-            || directGestureResolver.pendingRevision(for: command) != nil
-            || (isPressed && directBridge.isReady && heldCommandRevisions.isEmpty
-                && Date() >= companionGestureBarrierUntil
-                && !hasPendingInternetButtonInteraction) {
-            setDirectButton(command, isPressed: isPressed)
+        // Typed gestures never fall back to a second route or raw phases.
+        if let route = buttonRoute(command) {
+            setResolvedButton(command, pressed: isPressed, route: route)
             return
         }
         issueText = nil
@@ -1243,6 +1468,7 @@ final class WatchSessionController: NSObject, ObservableObject {
             let usesInternet = pendingInternetRevision != nil
                 || hasPendingInternetButtonInteraction
                 || (!localIsReady && internetIsReady)
+            if !usesInternet && remoteStatus.buttonCapabilities != nil { return }
             let selectedStatus = usesInternet ? internetRemoteStatus : remoteStatus
             guard (usesInternet || localIsReady),
                   let revision = pendingInternetRevision
@@ -1466,9 +1692,17 @@ final class WatchSessionController: NSObject, ObservableObject {
         }
     }
 
-    func activateButton(_ command: WatchRemoteCommand) {
-        setButton(command, isPressed: true)
-        setButton(command, isPressed: false)
+    func activateButton(_ command: WatchRemoteCommand, trigger: WristInternetRelayButtonTrigger = .singleClick) {
+        guard buttonTriggers(command).contains(trigger) else { return }
+        if let route = buttonRoute(command), let mapping = buttonMapping(command, route: route) {
+            gestures(for: route).cancel(command)
+            commitButton(command, trigger: trigger, revision: mapping.revision, route: route)
+        } else if internetIsReady, !localIsReady, let revision = internetRemoteStatus?.profileRevision {
+            sendInternetButton(command, trigger: trigger, profileRevision: revision)
+        } else if trigger == .singleClick {
+            setButton(command, isPressed: true)
+            setButton(command, isPressed: false)
+        }
     }
 
     @Published private(set) var audioModeOutcome: String?
@@ -1855,15 +2089,15 @@ final class WatchSessionController: NSObject, ObservableObject {
     /// Once the stop has left Watch, keep waiting for its receipt: local UI
     /// cancellation cannot retract a request that Codex may already accept.
     private func abortCodexCapture(failureText: String? = nil) {
-        if isIndependentAudioMode { audioModeOutcome = failureText ?? "本次录音已中断，未保存" }
         guard voiceGestureIsHeld || isVoiceStartPending || isVoiceActive || isVoiceFinalizing else {
             if awaitingVoiceOutcomeSessionID != nil {
                 codexVoiceStatusText = "已交给 Mac，正在确认发送结果"
             }
             return
         }
+        if isIndependentAudioMode { audioModeOutcome = failureText ?? "本次录音已中断，未保存" }
         if let streamID = voiceStreamID, let revision = voiceProfileRevision,
-           !voiceUsesInternet, session.activationState == .activated, session.isReachable {
+           !voiceUsesInternet, voiceTransport.isAvailable {
             sendControlMessage(
                 WatchRemoteProtocol.voiceCancelMessage(
                     streamID: streamID,
@@ -2261,15 +2495,20 @@ final class WatchSessionController: NSObject, ObservableObject {
 
     private func beginVoice(requestID: UInt64) async {
         let permitted = await audioCapture.requestPermission()
-        guard voiceRequestID == requestID,
-              voiceGestureIsHeld,
-              canStartVoice,
-              acceptsVoiceTarget(
-                  intent: voiceIntent,
-                  codexTaskIdentity: voiceCodexTaskIdentity,
-                  codexConversationTarget: voiceCodexConversationTarget
-              )
-        else { return }
+        guard voiceRequestID == requestID, voiceGestureIsHeld else { return }
+        guard canStartVoice, acceptsVoiceTarget(
+            intent: voiceIntent,
+            codexTaskIdentity: voiceCodexTaskIdentity,
+            codexConversationTarget: voiceCodexConversationTarget
+        ) else {
+            // Permission sheets can outlive the chosen route or conversation.
+            // Release only this request so the next tap can try again.
+            voiceGestureIsHeld = false
+            issueText = "连接或目标已变化，请重新开始"
+            if voiceIntent == .codexTask || voiceIntent == .codexConversation { codexVoiceStatusText = issueText }
+            clearVoiceStream()
+            return
+        }
         guard permitted else {
             if voiceIntent == .codexTask || voiceIntent == .codexConversation {
                 codexVoiceStatusText = "请在手表设置中允许麦克风访问"
@@ -2396,7 +2635,7 @@ final class WatchSessionController: NSObject, ObservableObject {
             return
         }
 
-        session.sendMessage(
+        voiceTransport.sendMessage(
             startMessage ?? [:],
             replyHandler: { [weak self] reply in
                 let response = WatchRemoteProtocol.voiceStartReply(from: reply)
@@ -2578,7 +2817,8 @@ final class WatchSessionController: NSObject, ObservableObject {
                 detail: remoteStatus.detail,
                 buttonTitles: remoteStatus.buttonTitles,
                 isActionProfileReady: remoteStatus.isActionProfileReady,
-                profileRevision: remoteStatus.profileRevision
+                profileRevision: remoteStatus.profileRevision,
+                buttonCapabilities: remoteStatus.buttonCapabilities
             )
         }
     }
@@ -2587,7 +2827,7 @@ final class WatchSessionController: NSObject, ObservableObject {
         let status = voiceUsesInternet ? internetRemoteStatus : remoteStatus
         let transportIsAvailable = voiceUsesInternet
             ? internetClient != nil
-            : (session.activationState == .activated && session.isReachable)
+            : voiceTransport.isAvailable
         return transportIsAvailable
             && status?.isMacConnected == true
             && status?.isActionProfileReady == true
@@ -2800,7 +3040,7 @@ final class WatchSessionController: NSObject, ObservableObject {
             endVoice(sendStopMessage: canSendVoiceStopForCurrentPath)
             return
         }
-        session.sendMessageData(envelope, replyHandler: { [weak self] replyData in
+        voiceTransport.sendMessageData(envelope, replyHandler: { [weak self] replyData in
             Task { @MainActor in
                 self?.handleAudioAcknowledgement(
                     replyData,
@@ -3148,6 +3388,7 @@ final class WatchSessionController: NSObject, ObservableObject {
         sendReleaseMessages: Bool,
         preservingInternetButtons: Bool = false
     ) {
+        cancelButtonRoute(.companion)
         if isCodexVoiceCaptureInProgress || isIndependentAudioMode { abortCodexCapture() }
         let hadLocalVoiceInteraction = voiceGestureIsHeld
             || isVoiceActive
@@ -3254,6 +3495,16 @@ final class WatchSessionController: NSObject, ObservableObject {
     ) {
         guard let message else {
             if reportsErrors { issueText = "请求身份无效，操作已取消" }
+            return
+        }
+        if let kind = WatchRemoteProtocol.kind(from: message), kind == .voiceStop || kind == .voiceCancel {
+            guard voiceTransport.isAvailable else {
+                if reportsErrors { handleCommunicationFailure() }
+                return
+            }
+            voiceTransport.sendMessage(message, replyHandler: nil) { [weak self] _ in
+                if reportsErrors { Task { @MainActor in self?.handleCommunicationFailure() } }
+            }
             return
         }
         guard session.activationState == .activated, session.isReachable else {
@@ -3395,14 +3646,28 @@ final class WatchSessionController: NSObject, ObservableObject {
     }
 
     private func invalidateLiveStatus() {
+        cancelButtonRoute(.companion)
+        targetQuery = nil
+        companionControlTargets = []
+        if !directBridge.isControlReady { clearPendingControls() }
         cancelHealthyStatusRefresh()
         statusHandshake.invalidate()
         hasFreshStatus = false
     }
 
     private func applyFreshStatus(_ status: WatchRemoteStatus) {
+        let wasReady = hasFreshStatus && remoteStatus.isMacConnected
         hasFreshStatus = statusHandshake.hasFreshStatus
         applyStatus(status)
+        if hasFreshStatus, status.isMacConnected {
+            // The device picker can already be on screen when the iPhone wakes.
+            // Refresh immediately rather than waiting for another view to appear.
+            if !wasReady || companionControlTargets.isEmpty { refreshControlTargets() }
+        } else if !directBridge.isControlReady {
+            targetQuery = nil
+            companionControlTargets = []
+            reconcileControls()
+        }
         if localIsReady {
             if heldCommandRevisions.isEmpty,
                !isVoiceActive,
@@ -3555,10 +3820,9 @@ final class WatchSessionController: NSObject, ObservableObject {
 
     private func reconcilePreferredConnectionPathIfIdle() {
         guard heldCommandRevisions.isEmpty,
-              directHeldCommands.isEmpty,
-              directSingleClickTasks.isEmpty,
-              directLongPressTasks.isEmpty,
-              directSendTasks.isEmpty,
+              directGestures.isIdle,
+              companionGestures.isIdle,
+              buttonSends.isEmpty,
               !hasPendingInternetButtonInteraction,
               !isVoiceStartPending,
               !isVoiceActive,
@@ -3590,6 +3854,7 @@ final class WatchSessionController: NSObject, ObservableObject {
         let previousVoiceOwner = remoteStatus.voiceOwner
         let shouldResetInteractions = status.requiresInteractionReset(from: remoteStatus)
         if shouldResetInteractions {
+            if !directBridge.isControlReady { clearPendingControls() }
             stopAllInteractions(sendReleaseMessages: session.isReachable)
         }
         remoteStatus = status
@@ -3800,10 +4065,11 @@ final class WatchSessionController: NSObject, ObservableObject {
             }
             WatchHaptics.play(.success)
         case .failed:
-            let detail = outcome.detail ?? "语音没有发送到 Codex"
-            codexVoiceStatusText = detail
-            issueText = detail
-            audioModeOutcome = detail
+            if outcome.intent == .codexConversation || outcome.intent == .codexTask {
+                codexVoiceStatusText = outcome.detail ?? "语音没有发送到 Codex"
+            } else {
+                audioModeOutcome = outcome.detail ?? "Mac 未完成本次语音操作"
+            }
             WatchHaptics.play(.failure)
         }
     }

@@ -78,7 +78,7 @@ Bundle 前缀必须唯一，且不能保留 `example` 占位值。Keychain servi
 `make install-mac` 安装到默认的用户级位置。如需升级其他位置中已核实的 Bridge，使用：
 
 ```bash
-scripts/build-macos.sh --install --target-app /absolute/path/WristRemoteBridge.app
+scripts/build-macos.sh --install --target-app /absolute/path/智表.app
 ```
 
 目标必须是非符号链接的绝对 `.app` 路径。安装脚本会比较现有目标可读取的 Bundle ID 与已验证构建产物，二者不一致时拒绝覆盖。若经确认的历史目标没有使用由前缀生成的默认 ID，只能在独立核对目标及其 Bundle ID 后，把 `WRISTREMOTE_BRIDGE_BUNDLE_IDENTIFIER` 写入已忽略的 `Config/Local.xcconfig`。
@@ -139,7 +139,7 @@ Watch 不接收或保存 Tailscale 地址。它通过 Watch Connectivity 把实�
 
 - Watch 麦克风：仅在用户启动语音时采集。
 - iPhone/Bridge 本地网络：Bonjour 和局域网链路。
-- iPhone 与 Mac 上的 Tailscale VPN：可选私有网络路径，由 Tailscale App 和操作系统控制，不由 Wrist Remote 管理。
+- iPhone 与 Mac 上的 Tailscale VPN：可选私有网络路径，由 Tailscale App 和操作系统控制，不由 智表 管理。
 - Bridge 辅助功能：按键动作和普通前台语音文本注入。
 - Bridge 语音识别：仅供普通前台听写使用的系统 Speech Framework。
 - 登录时启动：由用户在 Bridge 中选择，不是构建脚本的默认副作用。

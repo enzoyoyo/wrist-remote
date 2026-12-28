@@ -1,5 +1,57 @@
 import SwiftUI
 
+/// Provide one target across the title and the switch. This keeps Form rows,
+/// keyboard activation and VoiceOver from dispatching separate toggles.
+struct WristFormSwitchStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            HStack(spacing: 12) {
+                configuration.label
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                Toggle("", isOn: .constant(configuration.isOn))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(.isToggle)
+        .accessibilityValue(configuration.isOn ? "已开启" : "已关闭")
+    }
+}
+
+struct WristProfileRecovery: View {
+    @ObservedObject var profileStore: WatchActionProfileStore
+    @ObservedObject var connection: WristBridgeConnection
+
+    var body: some View {
+        if connection.isConnected, connection.supportsWatchActionProfiles,
+           let missing = profileStore.firstUnavailableApp(in: connection.watchApplicationTitles) {
+            NavigationLink {
+                WatchButtonCustomizationView(command: missing.command, profileStore: profileStore,
+                                             connection: connection)
+            } label: {
+                Label("重新设置「\(missing.command.displayTitle)」\(missing.trigger.displayTitle)的 App",
+                      systemImage: "exclamationmark.triangle")
+                    .frame(minHeight: 44)
+            }
+            .accessibilityIdentifier("repair-binding")
+        } else if connection.canRetryProfileSync {
+            Button("重新同步按键", systemImage: "arrow.triangle.2.circlepath") {
+                connection.retryProfileSync(profileStore.profile)
+            }
+            .frame(minHeight: 44)
+            .accessibilityIdentifier("retry-profile")
+        }
+    }
+}
+
 struct WatchCustomizationView: View {
     @ObservedObject var settings: WatchLayoutSettings
     @ObservedObject var profileStore: WatchActionProfileStore
@@ -17,7 +69,7 @@ struct WatchCustomizationView: View {
         var title: String {
             switch self {
             case .favorites: return "恢复默认收藏？"
-            case .mappings: return "恢复默认独立映射？"
+            case .mappings: return "恢复默认按键映射？"
             }
         }
 
@@ -26,7 +78,7 @@ struct WatchCustomizationView: View {
             case .favorites:
                 return "仅恢复 Apple Watch 的四个收藏位置，不会改动其他输入设备。"
             case .mappings:
-                return "仅恢复 Apple Watch 的单击、双击和长按动作，不会改动其他输入设备。"
+                return "将恢复手机与 Apple Watch 共用的所有单击、双击和长按动作。"
             }
         }
     }
@@ -34,31 +86,23 @@ struct WatchCustomizationView: View {
     var body: some View {
         Form {
             Section {
-                HStack(spacing: 12) {
-                    Image(systemName: "network")
-                        .frame(width: 24)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("互联网遥控")
-                        Text(relay.internetRelayStatusDetail)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Image(systemName: relay.isInternetProfileReady
-                        ? "checkmark.circle.fill"
-                        : "circle")
-                        .foregroundStyle(
-                            relay.isInternetProfileReady ? Color.accentColor : Color.secondary
-                        )
-                        .accessibilityLabel(
-                            relay.isInternetProfileReady ? "公网映射已就绪" : "公网映射未就绪"
-                        )
+                LabeledContent("Mac 按键同步") {
+                    Text(relay.isActionProfileReady ? "已同步 · \(profileStore.revision)" :
+                            (connection.isConnected ? connection.watchActionProfileError ?? "等待确认" : "连接后同步"))
+                        .foregroundStyle(.secondary)
                 }
-                .frame(minHeight: 44)
+                .accessibilityIdentifier("profile-sync-status")
+                WristProfileRecovery(profileStore: profileStore, connection: connection)
+                if WristInternetRelayConfiguration.isEnabledForCurrentBuild {
+                    LabeledContent("公网中继", value: relay.internetRelayStatusDetail)
+                }
+                Toggle("手机按键触感", isOn: $profileStore.phoneFeedbackEnabled)
+                    .toggleStyle(WristFormSwitchStyle())
+                    .accessibilityIdentifier("phone-feedback")
             } header: {
-                Text("同步状态")
+                Text("按键与反馈")
             } footer: {
-                Text("同一局域网内优先使用本地连接；离开局域网后才使用加密互联网通道。")
+                Text("收到 Mac 回执后，手机用轻震表示已执行，用提醒震动表示失败或未确认。手表触感在手表的「收藏与手感」里设置。")
             }
 
             Section {
@@ -75,6 +119,7 @@ struct WatchCustomizationView: View {
                             systemImage: settings.favorites[index].systemImage
                         )
                     }
+                    .accessibilityIdentifier("favorite-slot-\(index)")
                 }
             } header: {
                 Text("Apple Watch 收藏键")
@@ -106,11 +151,12 @@ struct WatchCustomizationView: View {
                         }
                     }
                     .frame(minHeight: 44)
+                    .accessibilityIdentifier("mapping-\(command.rawValue)")
                 }
             } header: {
-                Text("独立按键映射")
+                Text("手机与手表共用按键")
             } footer: {
-                Text("每个按键可分别设置单击、双击和长按。此配置只属于腕上遥控。")
+                Text("每个按键可分别设置单击、双击和长按。")
             }
 
             Section("恢复默认") {
@@ -119,18 +165,18 @@ struct WatchCustomizationView: View {
                 }
                 .frame(minHeight: 44)
 
-                Button("恢复默认独立映射", role: .destructive) {
+                Button("恢复默认按键映射", role: .destructive) {
                     pendingReset = .mappings
                 }
                 .frame(minHeight: 44)
             }
 
             Section {
-                Text("布局与独立映射会自动同步。只有 Mac 确认当前映射版本后，手表按键才会发送；不会回退到其他设备的映射。")
+                Text("Mac 确认新设置后，手机和手表才可以发送按键。")
                     .foregroundStyle(.secondary)
             }
         }
-        .navigationTitle("自定义按键")
+        .navigationTitle("按键与手感")
         .navigationBarTitleDisplayMode(.inline)
         .alert(item: $pendingReset) { target in
             Alert(
@@ -166,6 +212,7 @@ private struct WatchFavoriteSelectionView: View {
                 )
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("favorite-choice-\(command.rawValue)")
         }
         .navigationTitle("快捷键 \(index + 1)")
         .navigationBarTitleDisplayMode(.inline)
@@ -176,91 +223,56 @@ private struct WatchButtonCustomizationView: View {
     let command: WatchRemoteCommand
     @ObservedObject var profileStore: WatchActionProfileStore
     @ObservedObject var connection: WristBridgeConnection
+    @State private var editingTrigger: WatchActionTrigger?
 
     var body: some View {
         Form {
             ForEach(WatchActionTrigger.allCases) { trigger in
-                Section(trigger.displayTitle) {
+                let binding = profileStore.binding(for: command, trigger: trigger)
+                Section {
                     NavigationLink {
                         WatchActionSelectionView(
-                            command: command,
-                            trigger: trigger,
-                            profileStore: profileStore,
-                            connection: connection
+                            command: command, trigger: trigger, profileStore: profileStore, connection: connection
                         )
                     } label: {
-                        SettingsSelectionRow(
-                            title: "动作",
-                            value: binding(for: trigger).action.displayTitle,
-                            systemImage: "bolt"
-                        )
+                        SettingsSelectionRow(title: "动作", value: binding.action.displayTitle, systemImage: "bolt")
                     }
+                    .accessibilityIdentifier("edit-action-\(trigger.rawValue)")
 
-                    if binding(for: trigger).action == .customShortcut {
-                        NavigationLink {
-                            WatchShortcutEditorView(
-                                command: command,
-                                trigger: trigger,
-                                profileStore: profileStore
-                            )
+                    if binding.action == .customShortcut || binding.action == .openCustomApplication {
+                        let isShortcut = binding.action == .customShortcut
+                        Button {
+                            editingTrigger = trigger
                         } label: {
                             SettingsSelectionRow(
-                                title: "快捷键",
-                                value: binding(for: trigger).shortcut?.displayTitle ?? "未设置",
-                                systemImage: "keyboard"
+                                title: isShortcut ? "快捷键" : "Mac App",
+                                value: isShortcut ? binding.shortcut?.displayTitle ?? "未设置"
+                                    : binding.applicationProfileID.flatMap { connection.watchApplicationTitles[$0] }
+                                        ?? "不可用的 App",
+                                systemImage: isShortcut ? "keyboard" : "macwindow"
                             )
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("edit-value-\(trigger.rawValue)")
+                        .accessibilityHint("打开编辑器")
                     }
-
-                    if binding(for: trigger).action == .openCustomApplication {
-                        if sortedApplicationTitles.isEmpty {
-                            Text("请先连接 Mac，并在腕上遥控桥中添加自定义 App。")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .frame(minHeight: 44, alignment: .leading)
-                        } else {
-                            NavigationLink {
-                                WatchApplicationSelectionView(
-                                    command: command,
-                                    trigger: trigger,
-                                    profileStore: profileStore,
-                                    applicationTitles: connection.watchApplicationTitles
-                                )
-                            } label: {
-                                SettingsSelectionRow(
-                                    title: "Mac App",
-                                    value: selectedApplicationTitle(for: trigger),
-                                    systemImage: "app"
-                                )
-                            }
-                        }
+                } header: {
+                    Text(trigger.displayTitle)
+                } footer: {
+                    if trigger == .longPress {
+                        Text("手机与 Apple Watch 共用这组按键。更改会在 Mac 确认后生效。")
                     }
                 }
-            }
-
-            Section {
-                Text("这些动作只在 Apple Watch 上使用，不会读取或改写其他设备的按键设置。")
-                    .foregroundStyle(.secondary)
             }
         }
         .navigationTitle(command.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private func binding(for trigger: WatchActionTrigger) -> WatchActionBindingWire {
-        profileStore.binding(for: command, trigger: trigger)
-    }
-
-    private func selectedApplicationTitle(for trigger: WatchActionTrigger) -> String {
-        guard let profileID = binding(for: trigger).applicationProfileID else {
-            return "未设置"
-        }
-        return connection.watchApplicationTitles[profileID] ?? "不可用的 App"
-    }
-
-    private var sortedApplicationTitles: [(key: String, value: String)] {
-        connection.watchApplicationTitles.sorted {
-            $0.value.localizedStandardCompare($1.value) == .orderedAscending
+        .sheet(item: $editingTrigger) { trigger in
+            WatchBindingEditor(
+                command: command, trigger: trigger,
+                action: profileStore.binding(for: command, trigger: trigger).action,
+                profileStore: profileStore, connection: connection
+            )
         }
     }
 }
@@ -271,176 +283,218 @@ private struct WatchActionSelectionView: View {
     @ObservedObject var profileStore: WatchActionProfileStore
     @ObservedObject var connection: WristBridgeConnection
     @Environment(\.dismiss) private var dismiss
+    @State private var editor: Editor?
+    @State private var saved = false
+    @State private var search = ""
+
+    private enum Editor: String, Identifiable {
+        case shortcut, application
+        var id: Self { self }
+    }
 
     var body: some View {
         List {
             ForEach(WatchActionCategory.allCases) { category in
-                Section(category.displayTitle) {
-                    ForEach(actions(in: category), id: \.self) { action in
-                        Button {
-                            profileStore.setAction(
-                                action,
-                                for: command,
-                                trigger: trigger,
-                                defaultApplicationProfileID: sortedApplicationTitles.first?.key
-                            )
-                            dismiss()
-                        } label: {
-                            SettingsChoiceRow(
-                                title: action.displayTitle,
-                                systemImage: nil,
-                                isSelected: currentAction == action
-                            )
+                let actions = matchingActions.filter { $0.category == category }
+                if !actions.isEmpty {
+                    Section {
+                        ForEach(actions, id: \.self) { action in
+                            Button {
+                                switch action {
+                                case .openCustomApplication: editor = .application
+                                case .customShortcut: editor = .shortcut
+                                default:
+                                    profileStore.setAction(action, for: command, trigger: trigger)
+                                    dismiss()
+                                }
+                            } label: {
+                                SettingsChoiceRow(
+                                    title: action.displayTitle,
+                                    systemImage: action == .customShortcut ? "keyboard"
+                                        : action == .openCustomApplication ? "macwindow" : nil,
+                                    isSelected: profileStore.binding(for: command, trigger: trigger).action == action,
+                                    opensEditor: category == .custom
+                                )
+                            }
+                            .accessibilityIdentifier("choose-action-\(action.rawValue)")
+                            .buttonStyle(.plain)
+                            .disabled(action == .openCustomApplication && connection.watchApplicationTitles.isEmpty)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(
-                            action == .openCustomApplication
-                                && connection.watchApplicationTitles.isEmpty
-                        )
+                    } header: {
+                        Text(category.displayTitle)
+                    } footer: {
+                        if actions.contains(.openCustomApplication) && connection.watchApplicationTitles.isEmpty {
+                            Text("先在 Mac 的「按键与动作」里添加 App，再连接手机。")
+                        }
                     }
                 }
             }
-
-            if connection.watchApplicationTitles.isEmpty {
-                Section {
-                    Text("连接 Mac 并添加自定义 App 后，才可选择“打开自定义 App”。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+        }
+        // A floating bottom search bar can intercept the final action on iPhone.
+        .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always),
+                    prompt: "搜索动作或快捷键")
+        .scrollDismissesKeyboard(.immediately)
+        .overlay {
+            if matchingActions.isEmpty {
+                ContentUnavailableView("找不到动作", systemImage: "magnifyingglass",
+                                       description: Text("试试「音量」「复制」或「App」。"))
             }
         }
         .navigationTitle(trigger.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $editor, onDismiss: {
+            if saved { dismiss() }
+        }) { editor in
+            WatchBindingEditor(
+                command: command, trigger: trigger,
+                action: editor == .application ? .openCustomApplication : .customShortcut,
+                profileStore: profileStore, connection: connection,
+                didSave: { saved = true }
+            )
+        }
     }
 
-    private var currentAction: WatchActionKindWire {
-        profileStore.binding(for: command, trigger: trigger).action
+    private var matchingActions: [WatchActionKindWire] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return WatchActionKindWire.wristRemoteBridgeActions.filter {
+            query.isEmpty || $0.displayTitle.localizedCaseInsensitiveContains(query)
+                || $0.category.displayTitle.localizedCaseInsensitiveContains(query)
+                || ($0 == .openCustomApplication && "打开 App".localizedCaseInsensitiveContains(query))
+        }
+    }
+}
+
+/// All changes stay in a draft until explicitly confirmed, even when a list refreshes.
+private struct WatchBindingEditor: View {
+    let command: WatchRemoteCommand
+    let trigger: WatchActionTrigger
+    let action: WatchActionKindWire
+    @ObservedObject var profileStore: WatchActionProfileStore
+    @ObservedObject var connection: WristBridgeConnection
+    let didSave: () -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.dismiss) private var dismiss
+    @State private var shortcut: WatchShortcutWire
+    @State private var applicationID: String?
+    @State private var failed = false
+
+    init(command: WatchRemoteCommand, trigger: WatchActionTrigger, action: WatchActionKindWire,
+         profileStore: WatchActionProfileStore, connection: WristBridgeConnection,
+         didSave: @escaping () -> Void = {}) {
+        self.command = command
+        self.trigger = trigger
+        self.action = action
+        self.profileStore = profileStore
+        self.connection = connection
+        self.didSave = didSave
+        let current = profileStore.binding(for: command, trigger: trigger)
+        _shortcut = State(initialValue: current.shortcut ?? WatchShortcutKeyOption.returnKey.shortcut)
+        _applicationID = State(initialValue: current.applicationProfileID)
     }
 
-    private func actions(in category: WatchActionCategory) -> [WatchActionKindWire] {
-        WatchActionKindWire.wristRemoteBridgeActions.filter { $0.category == category }
+    var body: some View {
+        NavigationStack {
+            Form {
+                if action == .customShortcut {
+                    Section("按键") {
+                        NavigationLink {
+                            WatchShortcutKeySelectionView(currentShortcut: $shortcut)
+                        } label: {
+                            SettingsSelectionRow(title: "键", value: shortcut.keyLabel, systemImage: "keyboard")
+                        }
+                        .accessibilityIdentifier("shortcut-key")
+                    }
+                    Section("修饰键") {
+                        ForEach(WatchShortcutModifier.allCases) { modifier in
+                            Toggle(modifier.displayTitle, isOn: modifierBinding(modifier))
+                                .toggleStyle(WristFormSwitchStyle())
+                                .accessibilityIdentifier("shortcut-modifier-\(modifier.rawValue)")
+                        }
+                    }
+                    Section {
+                        LabeledContent("结果", value: shortcut.displayTitle)
+                            .accessibilityIdentifier("shortcut-result")
+                    }
+                } else {
+                    Section("选择 Mac App") {
+                        ForEach(sortedApplications, id: \.key) { item in
+                            Button { applicationID = item.key } label: {
+                                SettingsChoiceRow(title: item.value, systemImage: "macwindow",
+                                                  isSelected: applicationID == item.key)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("choose-app-\(item.key)")
+                        }
+                        if connection.watchApplicationTitles.isEmpty {
+                            Text("连接 Mac 后，请在「按键与动作」里添加 App。")
+                        } else if applicationID != nil && !canSave {
+                            Text("所选 App 已不可用，请重新选择。")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("\(command.displayTitle) · \(trigger.displayTitle)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }.accessibilityIdentifier("binding-cancel")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存", action: save).disabled(!canSave)
+                        .accessibilityIdentifier("binding-save")
+                }
+            }
+            .alert("按键未保存", isPresented: $failed) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text("暂时无法使用这组设置，请重新选择。")
+            }
+        }
+        .presentationDetents(editorDetents)
+        .presentationDragIndicator(.visible)
     }
 
-    private var sortedApplicationTitles: [(key: String, value: String)] {
+    private var editorDetents: Set<PresentationDetent> {
+        if action == .openCustomApplication, connection.watchApplicationTitles.count <= 4,
+           !dynamicTypeSize.isAccessibilitySize {
+            return [.medium, .large]
+        }
+        return [.large]
+    }
+
+    private var sortedApplications: [(key: String, value: String)] {
         connection.watchApplicationTitles.sorted {
             $0.value.localizedStandardCompare($1.value) == .orderedAscending
         }
     }
-}
 
-private struct WatchApplicationSelectionView: View {
-    let command: WatchRemoteCommand
-    let trigger: WatchActionTrigger
-    @ObservedObject var profileStore: WatchActionProfileStore
-    let applicationTitles: [String: String]
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        List {
-            ForEach(sortedApplicationTitles, id: \.key) { item in
-                Button {
-                    profileStore.setApplicationProfileID(
-                        item.key,
-                        for: command,
-                        trigger: trigger
-                    )
-                    dismiss()
-                } label: {
-                    SettingsChoiceRow(
-                        title: item.value,
-                        systemImage: "app",
-                        isSelected: selectedProfileID == item.key
-                    )
-                }
-                .buttonStyle(.plain)
-            }
-
-            if let selectedProfileID,
-               applicationTitles[selectedProfileID] == nil {
-                SettingsChoiceRow(
-                    title: "不可用的 App",
-                    systemImage: "exclamationmark.triangle",
-                    isSelected: true
-                )
-                .foregroundStyle(.secondary)
-            }
-        }
-        .navigationTitle("选择 Mac App")
-        .navigationBarTitleDisplayMode(.inline)
+    private var canSave: Bool {
+        if action == .customShortcut { return true }
+        guard action == .openCustomApplication, let applicationID else { return false }
+        return connection.watchApplicationTitles[applicationID] != nil
     }
 
-    private var selectedProfileID: String? {
-        profileStore.binding(for: command, trigger: trigger).applicationProfileID
-    }
-
-    private var sortedApplicationTitles: [(key: String, value: String)] {
-        applicationTitles.sorted {
-            $0.value.localizedStandardCompare($1.value) == .orderedAscending
-        }
-    }
-}
-
-private struct WatchShortcutEditorView: View {
-    let command: WatchRemoteCommand
-    let trigger: WatchActionTrigger
-    @ObservedObject var profileStore: WatchActionProfileStore
-
-    var body: some View {
-        Form {
-            Section("按键") {
-                NavigationLink {
-                    WatchShortcutKeySelectionView(
-                        command: command,
-                        trigger: trigger,
-                        profileStore: profileStore
-                    )
-                } label: {
-                    SettingsSelectionRow(
-                        title: "键",
-                        value: currentShortcut.keyLabel,
-                        systemImage: "keyboard"
-                    )
-                }
-            }
-
-            Section("修饰键") {
-                ForEach(WatchShortcutModifier.allCases) { modifier in
-                    Toggle(modifier.displayTitle, isOn: modifierBinding(modifier))
-                        .frame(minHeight: 44)
-                }
-            }
-
-            Section {
-                LabeledContent("结果", value: currentShortcut.displayTitle)
-            }
-        }
-        .navigationTitle("自定义快捷键")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private var currentShortcut: WatchShortcutWire {
-        profileStore.binding(for: command, trigger: trigger).shortcut
-            ?? WatchShortcutKeyOption.returnKey.shortcut
+    private func save() {
+        guard canSave else { return }
+        profileStore.setAction(action, for: command, trigger: trigger,
+                               applicationProfileID: applicationID, shortcut: shortcut)
+        let result = profileStore.binding(for: command, trigger: trigger)
+        guard result.action == action,
+              action == .customShortcut ? result.shortcut == shortcut : result.applicationProfileID == applicationID
+        else { failed = true; return }
+        didSave()
+        dismiss()
     }
 
     private func modifierBinding(_ modifier: WatchShortcutModifier) -> Binding<Bool> {
         Binding(
-            get: { currentShortcut.modifierFlagsRawValue & modifier.rawValue != 0 },
+            get: { shortcut.modifierFlagsRawValue & modifier.rawValue != 0 },
             set: { isEnabled in
-                var flags = currentShortcut.modifierFlagsRawValue
-                if isEnabled {
-                    flags |= modifier.rawValue
-                } else {
-                    flags &= ~modifier.rawValue
-                }
-                profileStore.setShortcut(
-                    WatchShortcutWire(
-                        keyCode: currentShortcut.keyCode,
-                        modifierFlagsRawValue: flags,
-                        keyLabel: currentShortcut.keyLabel
-                    ),
-                    for: command,
-                    trigger: trigger
+                let flags = shortcut.modifierFlagsRawValue
+                shortcut = WatchShortcutWire(
+                    keyCode: shortcut.keyCode,
+                    modifierFlagsRawValue: isEnabled ? flags | modifier.rawValue : flags & ~modifier.rawValue,
+                    keyLabel: shortcut.keyLabel
                 )
             }
         )
@@ -448,40 +502,41 @@ private struct WatchShortcutEditorView: View {
 }
 
 private struct WatchShortcutKeySelectionView: View {
-    let command: WatchRemoteCommand
-    let trigger: WatchActionTrigger
-    @ObservedObject var profileStore: WatchActionProfileStore
+    @Binding var currentShortcut: WatchShortcutWire
     @Environment(\.dismiss) private var dismiss
 
+    @State private var search = ""
+
     var body: some View {
-        List(keyOptions) { option in
+        let matches = WatchShortcutKeyOption.matching(keyOptions, search: search)
+        List(matches) { option in
             Button {
-                profileStore.setShortcut(
-                    WatchShortcutWire(
-                        keyCode: option.keyCode,
-                        modifierFlagsRawValue: currentShortcut.modifierFlagsRawValue,
-                        keyLabel: option.label
-                    ),
-                    for: command,
-                    trigger: trigger
+                currentShortcut = WatchShortcutWire(
+                    keyCode: option.keyCode,
+                    modifierFlagsRawValue: currentShortcut.modifierFlagsRawValue,
+                    keyLabel: option.label
                 )
                 dismiss()
             } label: {
                 SettingsChoiceRow(
-                    title: option.label,
-                    systemImage: nil,
+                    title: option.selectionTitle, systemImage: nil,
                     isSelected: option.keyCode == currentShortcut.keyCode
                 )
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("shortcut-option-\(option.keyCode)")
+        }
+        .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always),
+                    prompt: "搜索按键，如 F12、回车、方向键")
+        .scrollDismissesKeyboard(.immediately)
+        .overlay {
+            if matches.isEmpty {
+                ContentUnavailableView("找不到按键", systemImage: "keyboard",
+                                       description: Text("试试单个字母、数字或键名。"))
+            }
         }
         .navigationTitle("选择按键")
         .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private var currentShortcut: WatchShortcutWire {
-        profileStore.binding(for: command, trigger: trigger).shortcut
-            ?? WatchShortcutKeyOption.returnKey.shortcut
     }
 
     private var keyOptions: [WatchShortcutKeyOption] {
@@ -522,6 +577,7 @@ private struct SettingsChoiceRow: View {
     let title: String
     let systemImage: String?
     let isSelected: Bool
+    var opensEditor = false
 
     var body: some View {
         HStack(spacing: 12) {
@@ -534,6 +590,12 @@ private struct SettingsChoiceRow: View {
             if isSelected {
                 Image(systemName: "checkmark")
                     .foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
+            }
+            if opensEditor {
+                Image(systemName: "chevron.forward")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
                     .accessibilityHidden(true)
             }
         }

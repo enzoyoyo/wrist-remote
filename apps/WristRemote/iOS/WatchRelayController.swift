@@ -5,7 +5,7 @@ import UIKit
 
 @MainActor
 final class WatchRelayController: NSObject, ObservableObject {
-    nonisolated static let liveStatusRecoveryMilliseconds = 10_000
+    nonisolated static let liveStatusRecoveryMilliseconds = WatchConnectivityRecoveryPolicy.phoneRecoveryMilliseconds
     enum InternetProfileSyncState: Equatable {
         case unavailable
         case configured
@@ -86,6 +86,17 @@ final class WatchRelayController: NSObject, ObservableObject {
         super.init()
         observeState()
     }
+
+    #if DEBUG && targetEnvironment(simulator)
+    func installWatchFixture(reachable: Bool) {
+        guard session == nil else { return }
+        activationState = .activated
+        isWatchAppInstalled = true
+        isWatchPaired = true
+        isWatchReachable = reachable
+        isActionProfileReady = true
+    }
+    #endif
 
     func activate() {
         guard let session else {
@@ -639,7 +650,7 @@ final class WatchRelayController: NSObject, ObservableObject {
         else { return nil }
 
         switch kind {
-        case .controlCenter, .controlTargetList:
+        case .controlCenter, .controlTargetList, .buttonCommit:
             return false
         case .buttonEvent:
             guard let event = Self.validatedButtonEvent(
@@ -1426,6 +1437,13 @@ final class WatchRelayController: NSObject, ObservableObject {
         session.transferUserInfo(message)
     }
 
+    private var buttonCapabilities: WristButtonCapabilities? {
+        guard isActionProfileReady, connection.isPhoneRemoteReady(revision: actionProfileStore.revision) else {
+            return nil
+        }
+        return WristButtonCapabilities(profile: actionProfileStore.profile)
+    }
+
     private var currentStatus: WatchRemoteStatus {
         let owner: WatchRemoteProtocol.VoiceOwner
         switch connection.voiceOwner {
@@ -1455,7 +1473,7 @@ final class WatchRelayController: NSObject, ObservableObject {
         } else if let error = connection.watchActionProfileError {
             detail = error
         } else if connection.isConnected, !isActionProfileReady {
-            detail = "正在同步 Apple Watch 独立映射"
+            detail = "正在同步按键设置"
         } else {
             detail = nil
         }
@@ -1469,12 +1487,16 @@ final class WatchRelayController: NSObject, ObservableObject {
             isActionProfileReady: isActionProfileReady,
             profileRevision: isActionProfileReady
                 ? connection.acceptedWatchProfileRevision
-                : nil
+                : nil,
+            buttonCapabilities: buttonCapabilities
         )
     }
 
     private func updateWatchProperties(from session: WCSession) {
         activationState = session.activationState
+        if (isWatchPaired && !session.isPaired) || (isWatchAppInstalled && !session.isWatchAppInstalled) {
+            connection.resetWatchSession()
+        }
         isWatchPaired = session.isPaired
         isWatchAppInstalled = session.isWatchAppInstalled
         let reachable = session.activationState == .activated && session.isReachable
@@ -1562,6 +1584,7 @@ extension WatchRelayController: WCSessionDelegate {
 
     nonisolated func sessionDidBecomeInactive(_ session: WCSession) {
         DispatchQueue.main.async { [weak self] in
+            self?.connection.resetWatchSession()
             self?.updateWatchProperties(from: session)
             self?.finishAllWatchInteractions(sendReleases: true)
         }
@@ -1570,6 +1593,7 @@ extension WatchRelayController: WCSessionDelegate {
     nonisolated func sessionDidDeactivate(_ session: WCSession) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.connection.resetWatchSession()
             self.activationRequestInFlight = false
             self.updateWatchProperties(from: session)
             self.activate()
@@ -1612,7 +1636,27 @@ extension WatchRelayController: WCSessionDelegate {
             self.updateWatchProperties(from: session)
             switch WatchRemoteProtocol.kind(from: message) {
             case .controlTargetList:
-                replyHandler(["targets": (try? JSONEncoder().encode(self.connection.controlTargets)) ?? Data()])
+                Task { @MainActor [weak self] in
+                    guard let self, self.isWatchReachable else { replyHandler([:]); return }
+                    let result = await self.connection.requestControlTargets(previous: message["watchReceipt"] as? String)
+                    guard self.isWatchReachable, let data = try? JSONEncoder().encode(result.targets),
+                          data.count <= 64 * 1024 else { replyHandler([:]); return }
+                    var reply: [String: Any] = ["targets": data]
+                    if let receipt = result.watchReceipt {
+                        reply["watchReceipt"] = receipt
+                        reply["watchReturnConfirmed"] = result.watchReturnConfirmed
+                    }
+                    replyHandler(reply)
+                }
+            case .buttonCommit:
+                guard let commit = WristButtonCommit.decode(message) else { replyHandler([:]); return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.isWatchReachable else { replyHandler([:]); return }
+                    let receipt = await self.connection.sendCompanionButtonTrigger(
+                        commit, capabilities: self.buttonCapabilities
+                    )
+                    replyHandler(["receipt": (try? JSONEncoder().encode(receipt)) ?? Data()])
+                }
             case .controlCenter:
                 guard let data = message["control"] as? Data,
                       data.count < 2048,

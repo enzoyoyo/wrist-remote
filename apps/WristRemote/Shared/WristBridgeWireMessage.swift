@@ -94,6 +94,8 @@ struct WristBridgeWireMessage: Codable, Equatable {
     var controlCommand: WristControlCommand?
     var controlReceipt: WristControlReceipt?
     var controlTargets: [WristControlTarget]?
+    /// Only set by the bridge on a Watch relay reply. Absent on older peers.
+    var watchReturnConfirmed: Bool?
     var readingSession: WristReadingSessionState?
     var readingSessionCleared: Bool?
 
@@ -640,4 +642,29 @@ enum WristBridgeCommand: String, Sendable {
     case television = "tv"
     case volumeUp = "volume_up"
     case volumeDown = "volume_down"
+}
+
+/// A display-only receipt scoped to one authenticated phone session. The Watch
+/// returns the last Mac reply with its next ordinary target request. It never
+/// grants trust, enables a command, or authorizes a direct Watch connection.
+struct WristWatchReturnCheck {
+    static let lifetime: Duration = .seconds(12)
+    private var previous: (id: String, issued: ContinuousClock.Instant)?
+
+    mutating func issue(previous received: String?, now: ContinuousClock.Instant = .now)
+        -> (id: String, returned: Bool) {
+        let returned = previous.map {
+            $0.id == received && now >= $0.issued && now - $0.issued <= Self.lifetime
+        } ?? false
+        let id = UUID().uuidString
+        previous = (id, now)
+        return (id, returned)
+    }
+}
+
+enum WristLinkTiming {
+    static func milliseconds(_ duration: Duration) -> Int {
+        let bounded = min(max(duration, .zero), .seconds(60)).components
+        return max(1, Int(bounded.seconds) * 1_000 + Int(bounded.attoseconds / 1_000_000_000_000_000))
+    }
 }

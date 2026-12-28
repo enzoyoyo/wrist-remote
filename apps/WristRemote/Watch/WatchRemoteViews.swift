@@ -49,6 +49,8 @@ struct WatchControlMoreView: View {
             NavigationLink("Codex", value: WatchControlDestination.codex)
                 .accessibilityIdentifier("control-codex-entry")
             NavigationLink("连接设置", value: WatchControlDestination.connection)
+            NavigationLink("试按按键") { WatchPracticeView() }
+                .accessibilityIdentifier("practice-watch")
         }
         .navigationTitle("更多")
     }
@@ -82,35 +84,35 @@ private enum RemoteDeckPage: Int, CaseIterable, Identifiable {
 struct RemoteDeckView: View {
     @ObservedObject var controller: WatchSessionController
     @State private var selectedPage = RemoteDeckPage.direction
+    @State private var feedbackTitle: String?
 
     var body: some View {
         selectedRemotePage
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black)
-        .navigationTitle(selectedPage.title)
+        .navigationTitle(feedbackTitle ?? selectedPage.title)
         .navigationBarTitleDisplayMode(.inline)
+        .task(id: controller.buttonFeedback) {
+            guard let state = controller.buttonFeedback else { feedbackTitle = nil; return }
+            feedbackTitle = state.summary
+            guard state != .waiting else { return }
+            do { try await Task.sleep(for: .seconds(1.6)) } catch { return }
+            feedbackTitle = nil
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 NavigationLink {
-                    RemoteDeckPageSelectionView(selectedPage: $selectedPage)
+                    RemoteDeckPageSelectionView(controller: controller, selectedPage: $selectedPage)
                 } label: {
-                    Image(systemName: "rectangle.3.group")
+                    Image(systemName: "square.grid.2x2.fill")
+                        .symbolRenderingMode(.monochrome)
+                        .foregroundStyle(.white)
                 }
+                .tint(.wristRemoteSurface)
                 .accessibilityIdentifier("remote-page-picker")
                 .accessibilityLabel("选择遥控页")
-                .accessibilityValue(selectedPage.title)
-                .accessibilityHint("选择方向、功能或收藏页面，不会触发遥控按键")
-            }
-            ToolbarItem(placement: .bottomBar) {
-                NavigationLink {
-                    WatchDirectConnectionView(controller: controller)
-                } label: {
-                    Label(controller.remoteConnectionPathText, systemImage: "link")
-                }
-                .accessibilityIdentifier("remote-connection-settings")
-                .accessibilityLabel("连接状态：\(controller.remoteConnectionPathText)")
-                .accessibilityValue(controller.directButtonOutcome ?? controller.statusDetail)
-                .accessibilityHint("查看连接与执行结果，或重新连接；不会触发遥控动作")
+                .accessibilityValue("\(selectedPage.title)，\(controller.remoteConnectionPathText)")
+                .accessibilityHint("切换方向、功能、收藏或查看连接与执行结果")
             }
         }
     }
@@ -131,31 +133,45 @@ struct RemoteDeckView: View {
 }
 
 private struct RemoteDeckPageSelectionView: View {
+    @ObservedObject var controller: WatchSessionController
     @Binding var selectedPage: RemoteDeckPage
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        List(RemoteDeckPage.allCases) { page in
-            Button {
-                if page != selectedPage {
-                    WatchHaptics.play(
-                        page.rawValue > selectedPage.rawValue ? .directionDown : .directionUp
-                    )
-                    selectedPage = page
+        List {
+            ForEach(RemoteDeckPage.allCases) { page in
+                Button {
+                    if page != selectedPage {
+                        WatchHaptics.play(page.rawValue > selectedPage.rawValue ? .directionDown : .directionUp)
+                        selectedPage = page
+                    }
+                    dismiss()
+                } label: {
+                    HStack {
+                        Label(page.title, systemImage: page.systemImage)
+                        Spacer()
+                        if page == selectedPage {
+                            Image(systemName: "checkmark").foregroundStyle(Color.wristRemoteAccent)
+                        }
+                    }
                 }
-                dismiss()
+                .accessibilityLabel("\(page.title)页")
+            }
+            NavigationLink {
+                WatchDirectConnectionView(controller: controller)
             } label: {
-                HStack {
-                    Label(page.title, systemImage: page.systemImage)
-                    Spacer()
-                    if page == selectedPage {
-                        Image(systemName: "checkmark")
-                            .foregroundStyle(Color.wristRemoteAccent)
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(controller.remoteConnectionPathText, systemImage: "link")
+                    if let result = controller.remoteButtonOutcome {
+                        Text(result).font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
-            .accessibilityLabel("\(page.title)页")
+            .accessibilityIdentifier("remote-connection-settings")
+            .accessibilityLabel("连接状态：\(controller.remoteConnectionPathText)")
+            .accessibilityValue(controller.remoteButtonOutcome ?? controller.statusDetail)
         }
+        .navigationTitle("遥控页")
     }
 }
 
@@ -164,7 +180,7 @@ private struct DirectionRemotePage: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let spacing: CGFloat = 8
+            let spacing: CGFloat = proxy.size.height < 162 ? 4 : 8
             let widthBound = (proxy.size.width - spacing * 2) / 3
             let heightBound = (proxy.size.height - spacing * 2) / 3
             let buttonSize = min(58, max(44, min(widthBound, heightBound)))
@@ -199,9 +215,14 @@ private struct DirectionButton: View {
 
     var body: some View {
         RemotePressButton(
-            isEnabled: controller.isReady,
+            isEnabled: !controller.buttonTriggers(command).isEmpty,
             accessibilityLabel: command.accessibilityTitle,
-            accessibilityHint: controller.title(for: command)
+            accessibilityHint: controller.title(for: command),
+            cancel: { controller.cancelButton(command) },
+            doubleClick: controller.buttonTriggers(command).contains(.doubleClick)
+                ? { controller.activateButton(command, trigger: .doubleClick) } : nil,
+            longPress: controller.buttonTriggers(command).contains(.longPress)
+                ? { controller.activateButton(command, trigger: .longPress) } : nil
         ) { isPressed in
             controller.setButton(command, isPressed: isPressed)
         } activate: {
@@ -220,10 +241,12 @@ private struct DirectionButton: View {
             .background(
                 isConfirm
                     ? Color.wristRemoteAccent.opacity(0.24)
-                    : Color.secondary.opacity(0.18)
+                    : Color.secondary.opacity(0.18),
+                ignoresSafeAreaEdges: []
             )
             .clipShape(Circle())
         }
+        .accessibilityValue(controller.feedbackCommand == command ? controller.remoteButtonOutcome ?? "" : "")
     }
 }
 
@@ -232,7 +255,7 @@ private struct FunctionRemotePage: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let spacing: CGFloat = 8
+            let spacing: CGFloat = proxy.size.height < 162 ? 4 : 8
             let rowHeight = min(
                 58,
                 max(44, (proxy.size.height - spacing * 2) / 3)
@@ -259,6 +282,8 @@ private struct FunctionRemotePage: View {
                 .frame(height: rowHeight)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // The system toolbar's hit target extends below its round glyph.
+            .offset(y: proxy.size.height < 162 ? 4 : 0)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("功能键")
@@ -271,9 +296,14 @@ private struct FunctionButton: View {
 
     var body: some View {
         RemotePressButton(
-            isEnabled: controller.isReady,
+            isEnabled: !controller.buttonTriggers(command).isEmpty,
             accessibilityLabel: command.accessibilityTitle,
-            accessibilityHint: controller.title(for: command)
+            accessibilityHint: controller.title(for: command),
+            cancel: { controller.cancelButton(command) },
+            doubleClick: controller.buttonTriggers(command).contains(.doubleClick)
+                ? { controller.activateButton(command, trigger: .doubleClick) } : nil,
+            longPress: controller.buttonTriggers(command).contains(.longPress)
+                ? { controller.activateButton(command, trigger: .longPress) } : nil
         ) { isPressed in
             controller.setButton(command, isPressed: isPressed)
         } activate: {
@@ -285,6 +315,7 @@ private struct FunctionButton: View {
             )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityValue(controller.feedbackCommand == command ? controller.remoteButtonOutcome ?? "" : "")
     }
 }
 
@@ -315,7 +346,8 @@ private struct VoiceRemoteButton: View {
             .background(
                 controller.isVoiceActive
                     ? Color.wristRemoteAccent.opacity(0.35)
-                    : Color.secondary.opacity(0.18)
+                    : Color.secondary.opacity(0.18),
+                ignoresSafeAreaEdges: []
             )
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
@@ -347,11 +379,11 @@ private struct FavoritesRemotePage: View {
     @ObservedObject var controller: WatchSessionController
 
     var body: some View {
-        VStack(spacing: 8) {
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+        VStack(spacing: 4) {
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 4) {
                 ForEach(controller.favorites) { command in
                     FunctionButton(command: command, controller: controller)
-                        .frame(height: 52)
+                        .frame(height: 44)
                 }
             }
 
@@ -360,8 +392,9 @@ private struct FavoritesRemotePage: View {
             } label: {
                 Label("收藏与手感", systemImage: "slider.horizontal.3")
                     .font(.caption.weight(.semibold))
-                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .frame(maxWidth: .infinity)
             }
+            .frame(minHeight: 44)
             .buttonStyle(.bordered)
             .accessibilityHint("调整四个收藏按钮与遥控、语音和会话的触觉反馈")
         }
@@ -451,7 +484,7 @@ private struct RemoteButtonLabel: View {
                 .lineLimit(1)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.secondary.opacity(0.18))
+        .background(Color.secondary.opacity(0.18), ignoresSafeAreaEdges: [])
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
@@ -462,12 +495,18 @@ private struct RemotePressButton<Label: View>: View {
     let accessibilityHint: String?
     let onPressChanged: (Bool) -> Void
     let activate: () -> Void
+    let cancel: (() -> Void)?
+    let doubleClick: (() -> Void)?
+    let longPress: (() -> Void)?
     @ViewBuilder let label: Label
 
     init(
         isEnabled: Bool,
         accessibilityLabel: String,
         accessibilityHint: String? = nil,
+        cancel: (() -> Void)? = nil,
+        doubleClick: (() -> Void)? = nil,
+        longPress: (() -> Void)? = nil,
         onPressChanged: @escaping (Bool) -> Void,
         activate: @escaping () -> Void,
         @ViewBuilder label: () -> Label
@@ -477,62 +516,98 @@ private struct RemotePressButton<Label: View>: View {
         self.accessibilityHint = accessibilityHint
         self.onPressChanged = onPressChanged
         self.activate = activate
+        self.cancel = cancel
+        self.doubleClick = doubleClick
+        self.longPress = longPress
         self.label = label()
     }
 
-    var body: some View {
-        Button(action: {}) {
-            label
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .buttonStyle(RemotePressTrackingStyle(onPressChanged: onPressChanged))
-        .disabled(!isEnabled)
-        .opacity(isEnabled ? 1 : 0.45)
-        .accessibilityLabel(accessibilityLabel)
-        .accessibilityHint(accessibilityHint ?? "使用 Apple Watch 独立按键映射")
-        .accessibilityAction {
-            activate()
-        }
-    }
-}
-
-private struct RemotePressTrackingStyle: ButtonStyle {
-    let onPressChanged: (Bool) -> Void
-
-    func makeBody(configuration: Configuration) -> some View {
-        RemotePressTrackingBody(
-            label: configuration.label,
-            isPressed: configuration.isPressed,
-            onPressChanged: onPressChanged
-        )
-    }
-}
-
-private struct RemotePressTrackingBody<Label: View>: View {
-    let label: Label
-    let isPressed: Bool
-    let onPressChanged: (Bool) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var reportedPressed = false
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.isEnabled) private var parentEnabled
+    @GestureState private var fingerIsDown = false
+    @State private var contact = WristButtonContact()
+
+    private var acceptsInput: Bool { isEnabled && parentEnabled && scenePhase == .active }
 
     var body: some View {
         label
-            .scaleEffect(!reduceMotion && isPressed ? 0.96 : 1)
-            .opacity(isPressed ? 0.76 : 1)
-            .animation(
-                reduceMotion ? nil : .easeOut(duration: 0.08),
-                value: isPressed
-            )
-            .onChange(of: isPressed) { _, newValue in
-                guard reportedPressed != newValue else { return }
-                reportedPressed = newValue
-                onPressChanged(newValue)
+            .scaleEffect(!reduceMotion && contact.isPressed ? 0.96 : 1)
+            .opacity(!isEnabled ? 0.45 : contact.isPressed ? 0.76 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: contact.isPressed)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(pressGesture)
+            .disabled(!isEnabled)
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(accessibilityLabel)
+            .accessibilityHint(accessibilityHint ?? "使用手机与手表共用的按键设置")
+            .accessibilityAction {
+                if acceptsInput { activate() }
             }
-            .onDisappear {
-                guard reportedPressed else { return }
-                reportedPressed = false
-                onPressChanged(false)
+            .accessibilityActions {
+                if acceptsInput, let doubleClick { Button("双击动作", action: doubleClick) }
+                if acceptsInput, let longPress { Button("长按动作", action: longPress) }
             }
+            .onChange(of: acceptsInput) { _, enabled in
+                if !enabled { cancelPending(waitForLift: true) }
+            }
+            .onChange(of: fingerIsDown) { _, down in
+                guard !down, contact.hasContact else { return }
+                // A cancelled system gesture resets GestureState without an
+                // onEnded. Let normal lifts finish first, even on a busy Watch.
+                let generation = contact.generation
+                Task { @MainActor in
+                    await Task.yield()
+                    guard !fingerIsDown else { return }
+                    forward(contact.interrupt(generation: generation))
+                }
+            }
+            .onDisappear { cancelPending() }
+    }
+
+    // ButtonStyle.isPressed is a rendering value. During a fast double tap
+    // two edges can occur in a single frame, hiding the lift between presses.
+    private var pressGesture: some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .local)
+            .updating($fingerIsDown) { _, down, _ in down = true }
+            .onChanged { value in
+                forward(contact.update(enabled: acceptsInput, travel: travel(value)))
+            }
+            .onEnded { value in
+                forward(contact.end(enabled: acceptsInput, travel: travel(value)))
+            }
+    }
+
+    private func travel(_ value: DragGesture.Value) -> Double {
+        // Push-to-talk continues until lift. Only command keys cancel on drift.
+        guard cancel != nil else { return 0 }
+        return Double(hypot(value.translation.width, value.translation.height))
+    }
+
+    private func forward(_ event: WristButtonContact.Event?) {
+        switch event {
+        case .pressed: onPressChanged(true)
+        case .released: onPressChanged(false)
+        case .cancelled:
+            if let cancel { cancel() } else { onPressChanged(false) }
+        case nil: break
+        }
+    }
+
+    private func cancelPending(waitForLift: Bool = false) {
+        // A route that reconnects mid-contact must not turn the ongoing drag
+        // into a second press. A disappearing page has no further lift.
+        let interrupted = waitForLift && contact.hasContact
+            ? contact.update(enabled: false, travel: 0)
+            : contact.interrupt(generation: contact.generation)
+        if let cancel {
+            // Also invalidate a first tap waiting for its double-click window.
+            cancel()
+        } else if interrupted != nil {
+            onPressChanged(false)
+        }
     }
 }
 
@@ -606,4 +681,59 @@ private extension WatchRemoteCommand {
 
 #Preview("未连接") {
     WatchRemoteRootView(controller: WatchSessionController())
+}
+
+/// Use the regular Watch contact and timing code with a local-only destination.
+@MainActor
+private final class WatchPracticeModel: ObservableObject {
+    @Published private(set) var history = WristPracticeHistory()
+    private lazy var gestures = WristResolvedButtonGestures { [weak self] _, trigger, _ in
+        self?.record(trigger)
+    }
+
+    func record(_ trigger: WristPracticeHistory.Trigger) {
+        history.record(trigger)
+        WatchHaptics.play(.click)
+    }
+
+    func contact(_ down: Bool) {
+        if down { gestures.press(.ok, revision: 0, enabled: Set(WristPracticeHistory.Trigger.allCases)) }
+        else { gestures.release(.ok) }
+    }
+
+    func cancel() { gestures.reset() }
+}
+
+struct WatchPracticeView: View {
+    @StateObject private var model = WatchPracticeModel()
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        VStack(spacing: 4) {
+            Text(model.history.summary)
+                .font(.headline).lineLimit(1).minimumScaleFactor(0.68)
+                .accessibilityIdentifier("practice-result")
+            RemotePressButton(
+                isEnabled: phase == .active, accessibilityLabel: "在这里试按",
+                accessibilityHint: "单击、双击或长按。只在手表上反馈。",
+                cancel: model.cancel,
+                doubleClick: { model.record(.doubleClick) },
+                longPress: { model.record(.longPress) },
+                onPressChanged: model.contact, activate: { model.record(.singleClick) }
+            ) {
+                Image(systemName: "hand.tap.fill").font(.title2)
+                    .foregroundStyle(Color.wristRemoteAccent)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.wristRemoteSurface, in: RoundedRectangle(cornerRadius: 18))
+            }
+            .frame(minHeight: 44)
+            Text("不会控制 Mac")
+                .foregroundStyle(.secondary).font(.caption2).lineLimit(1).minimumScaleFactor(0.65)
+        }
+        .padding(.horizontal, 8)
+        .navigationTitle("试按按键")
+        .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: phase) { _, value in if value != .active { model.cancel() } }
+        .onDisappear { model.cancel() }
+    }
 }

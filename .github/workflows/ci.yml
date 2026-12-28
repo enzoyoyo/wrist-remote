@@ -99,7 +99,7 @@ jobs:
         run: cp Config/Local.xcconfig.example Config/Local.xcconfig
       - name: Run all test suites
         run: make test
-      - name: Run iOS unit, watchOS and iPad UI tests
+      - name: Run iOS unit and iPhone, watchOS and iPad UI tests
         env:
           WRISTREMOTE_TEST_RESULTS_DIR: ${{ runner.temp }}/wrist-remote-test-results
         run: make test-simulators

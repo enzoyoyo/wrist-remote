@@ -24,8 +24,7 @@ struct WristControlCommand: Codable, Equatable, Sendable {
     }
 
     func isValid(now: Int64) -> Bool {
-        guard !targetID.isEmpty, targetID.utf8.count <= 80,
-              targetID.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || "-:".unicodeScalars.contains($0) }),
+        guard WristControlTarget.supportsID(targetID),
               x.isFinite, y.isFinite, abs(x) <= 400, abs(y) <= 400,
               issuedAt > 0, issuedAt <= now, now - issuedAt <= 1_500
         else { return false }
@@ -40,6 +39,34 @@ struct WristControlTarget: Codable, Equatable, Identifiable, Sendable {
     let kind: Kind
     let detail: String
     let actions: [WristControlCommand.Action]
+    var reading: WristReadingProgress? = nil
+
+    static func supportsID(_ id: String) -> Bool {
+        !id.isEmpty && id.utf8.count <= 80 && id.unicodeScalars.allSatisfy {
+            CharacterSet.alphanumerics.contains($0) || "-:".unicodeScalars.contains($0)
+        }
+    }
+
+    /// Exclude ambiguous or stale destinations before building a ForEach or
+    /// sending input. A single-page reader legitimately offers no actions.
+    static func catalog(_ targets: [Self]) -> [Self] {
+        guard targets.count <= 64 else { return [] }
+        let byID = Dictionary(grouping: targets, by: \.id)
+        return targets.filter { target in
+            guard supportsID(target.id), byID[target.id]?.count == 1,
+                  !target.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  target.name.count <= 255, target.detail.count <= 500,
+                  !target.name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+                  target.actions.count == Set(target.actions).count else { return false }
+            switch target.kind {
+            case .mac: return target.id == "mac" && target.reading == nil
+            case .television: return target.id.hasPrefix("tv-") && target.reading == nil
+            case .readingSession:
+                return target.id.hasPrefix("reading-") && target.reading?.isValid != false
+                    && target.actions.allSatisfy(WristReadingSessionState.actions.contains)
+            }
+        }
+    }
 }
 
 struct WristControlReceipt: Codable, Equatable, Sendable {
@@ -82,10 +109,18 @@ enum WristControlFlightPolicy {
 }
 
 struct WristControlReplayGate {
+    // Allow continuous high-refresh-rate drags through the ten-second replay
+    // window. Sweep periodically, never evict an unexpired command for space.
+    static let limit = 2_048
     private var seen: [UUID: Int64] = [:]
+    private var lastSweep: Int64?
     mutating func accept(_ command: WristControlCommand, now: Int64) -> Bool {
-        seen = seen.filter { now < $0.value || now - $0.value < 10_000 }
-        guard command.isValid(now: now), seen[command.id] == nil, seen.count < 512 else { return false }
+        guard command.isValid(now: now) else { return false }
+        if lastSweep.map({ now < $0 || now - $0 >= 250 }) ?? true {
+            seen = seen.filter { now < $0.value || now - $0.value < 10_000 }
+            lastSweep = now
+        }
+        guard seen[command.id] == nil, seen.count < Self.limit else { return false }
         seen[command.id] = now
         return true
     }

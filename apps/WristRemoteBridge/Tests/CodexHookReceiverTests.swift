@@ -93,16 +93,23 @@ final class CodexHookReceiverTests: XCTestCase {
         let coordinator = CodexTaskCoordinator()
         let receiver = CodexHookReceiver(
             coordinator: coordinator,
-            port: 61_928,
+            port: 0,
             bearerToken: bearerToken
         )
         let ready = expectation(description: "loopback receiver ready")
         receiver.onStateChange = { state in
-            if state == .ready { ready.fulfill() }
+            switch state {
+            case .ready: ready.fulfill()
+            case .failed(let reason):
+                XCTFail(reason)
+                ready.fulfill()
+            case .starting, .stopped: break
+            }
         }
         receiver.start()
-        await fulfillment(of: [ready], timeout: 3)
         defer { receiver.stop() }
+        await fulfillment(of: [ready], timeout: 3)
+        let port = try XCTUnwrap(receiver.boundPortForTesting.flatMap { $0 == 0 ? nil : $0 })
 
         let payload: [String: Any] = [
             "session_id": "11111111-1111-4111-8111-111111111111",
@@ -111,7 +118,7 @@ final class CodexHookReceiverTests: XCTestCase {
             "cwd": FileManager.default.temporaryDirectory.path,
             "prompt": "Example loopback prompt",
         ]
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:61928/codex-hook")!)
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/codex-hook")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")

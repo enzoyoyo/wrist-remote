@@ -145,7 +145,8 @@ struct CodexNativeVoiceTranscriber: Sendable {
             request.setValue("Bearer \(authentication.token)", forHTTPHeaderField: "Authorization")
             request.setValue(authentication.accountID, forHTTPHeaderField: "ChatGPT-Account-Id")
             request.setValue("wrist_remote_bridge", forHTTPHeaderField: "originator")
-            request.setValue("WristRemoteBridge/0.5.0", forHTTPHeaderField: "User-Agent")
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+            request.setValue("WristRemoteBridge/\(version)", forHTTPHeaderField: "User-Agent")
             let (data, status) = try await transport.response(for: request, maximumBytes: Self.maximumResponseBytes)
             try Task.checkCancellation()
             switch status {

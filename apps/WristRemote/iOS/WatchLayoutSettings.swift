@@ -3,13 +3,8 @@ import Foundation
 
 @MainActor
 final class WatchLayoutSettings: ObservableObject {
-    static let favoriteCount = 4
-    static let defaultFavorites: [WatchRemoteCommand] = [
-        .back,
-        .home,
-        .volumeUp,
-        .volumeDown,
-    ]
+    static let defaultFavorites = WatchRemoteCommand.defaultFavorites
+    static let favoriteCount = defaultFavorites.count
 
     @Published private(set) var favorites: [WatchRemoteCommand]
 

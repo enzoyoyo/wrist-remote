@@ -161,6 +161,24 @@ final class BridgePreferences {
         return trustedIdentityStore.save(fingerprints)
     }
 
+    /// Called only from the server queue after all private transports stop.
+    /// A failed Keychain read or write is never presented as a successful reset.
+    func revokePairedDevices() -> Bool {
+        switch trustedIdentityStore.load() {
+        case .unavailable:
+            return false
+        case let .loaded(current) where !current.isEmpty:
+            guard trustedIdentityStore.save([]),
+                  case let .loaded(verified) = trustedIdentityStore.load(), verified.isEmpty else { return false }
+        case .notFound, .loaded:
+            break
+        }
+        // An old migration may have been delayed while the Keychain was locked.
+        // Do not let that stale copy grant access on the next launch.
+        defaults.removeObject(forKey: Self.trustedIdentityFingerprintsKey)
+        return defaults.object(forKey: Self.trustedIdentityFingerprintsKey) == nil
+    }
+
     private func migrateLegacyTrustedIdentityFingerprints() {
         guard let legacyFingerprints = defaults.stringArray(
             forKey: Self.trustedIdentityFingerprintsKey
@@ -177,6 +195,23 @@ final class BridgePreferences {
         let migrated = existing.union(legacyFingerprints)
         guard trustedIdentityStore.save(migrated) else { return }
         defaults.removeObject(forKey: Self.trustedIdentityFingerprintsKey)
+    }
+
+    static func applicationSelection(
+        displayName: String, bundleIdentifier: String, path: String, existing: [BridgeApplicationProfile]
+    ) -> [BridgeApplicationProfile]? {
+        let title = displayName.lowercased().hasSuffix(".app") ? String(displayName.dropLast(4)) : displayName
+        let identifier = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let index = existing.firstIndex { $0.bundleIdentifier == identifier }
+        let selection = BridgeApplicationProfile(
+            id: index.map { existing[$0].id } ?? UUID(), title: title, bundleIdentifier: identifier, applicationPath: path
+        )
+        guard let profile = normalizedProfiles([selection]).first,
+              profile.title.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        var updated = existing
+        if let index { updated[index] = profile }
+        else { updated.append(profile) }
+        return updated
     }
 
     static func normalizedProfiles(

@@ -347,7 +347,8 @@ def scan_urls(relative: str, data: bytes, scope: str) -> None:
             "https://" + "livecontainer.github.io/docs/faq",
         }:
             continue
-        if relative == "README.md" and url.rstrip(")") in {
+        if relative in {"README.md", "README.en.md", "README.zh-CN.md", "INSTALL.md"} and url.rstrip(")") in {
+            "https://" + "github.com/enzoyoyo/wrist-remote/releases/latest",
             "https://" + "github.com/enzoyoyo/wrist-remote.git",
         }:
             continue

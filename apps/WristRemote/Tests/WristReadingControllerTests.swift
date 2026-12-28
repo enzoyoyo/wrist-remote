@@ -43,6 +43,69 @@ final class WristReadingControllerTests: XCTestCase {
         reader.stop()
     }
 
+    func testWhitespaceSeparatorsKeepMeaningfulLineBreaksAndDoNotStartTwice() throws {
+        var publishes = 0
+        let reader = WristReadingController(dependencies: .init(isConnected: { true },
+            publish: { _ in publishes += 1 }, setReceiver: { _ in }))
+        reader.text = "第一行\n第二行\n \t\n第二段\r\n\r\n第三段\n\n"
+        reader.start()
+        let original = try XCTUnwrap(reader.state?.id)
+        reader.start()
+        XCTAssertEqual(reader.pages, ["第一行\n第二行", "第二段", "第三段"])
+        XCTAssertEqual(reader.state?.id, original)
+        XCTAssertEqual(publishes, 1)
+        reader.stop()
+        reader.stop()
+        XCTAssertEqual(publishes, 2)
+        XCTAssertTrue(reader.pages.isEmpty)
+    }
+
+    func testDisconnectedGestureCannotAcknowledgeAnOldPage() throws {
+        var online = true
+        var receiver: ((WristControlCommand) -> WristControlReceipt)?
+        let reader = WristReadingController(dependencies: .init(isConnected: { online },
+            publish: { _ in }, setReceiver: { receiver = $0 }))
+        reader.start()
+        let id = try XCTUnwrap(reader.state?.targetID)
+        online = false
+        let reply = receiver?(.init(targetID: id, action: .nextPage))
+        XCTAssertEqual(reply?.accepted, false)
+        XCTAssertNil(reader.state)
+        XCTAssertNil(receiver)
+    }
+
+    func testImportPreservesDraftOnFailureAndAcceptsUTF8WithBOM() throws {
+        let reader = WristReadingController(dependencies: .init(isConnected: { true },
+            publish: { _ in }, setReceiver: { _ in }))
+        reader.text = "旧稿"
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".txt")
+        defer { try? FileManager.default.removeItem(at: file) }
+        for bad in [Data([0xff, 0xfe]), Data(repeating: 65, count: 200_001), Data("  \n \n".utf8),
+                    Data("二进制\0".utf8)] {
+            try bad.write(to: file)
+            reader.importText(file)
+            XCTAssertNotNil(reader.detail)
+            XCTAssertEqual(reader.text, "旧稿")
+        }
+        try Data("\u{FEFF}新稿\n\n另一段".utf8).write(to: file)
+        reader.importText(file)
+        XCTAssertEqual(reader.text, "新稿\n\n另一段")
+        XCTAssertNil(reader.detail)
+        reader.start()
+        XCTAssertEqual(reader.pages, ["新稿", "另一段"])
+        reader.stop()
+    }
+
+    func testPreviewDisallowsMutatingPrivatePairingAndNetwork() {
+        let connection = WristBridgeConnection(networkingEnabled: false)
+        XCTAssertFalse(connection.canRestartDiscovery)
+        XCTAssertFalse(connection.forgetTrustedMacIdentity())
+        XCTAssertFalse(connection.resetInstallationIdentity())
+        XCTAssertEqual(connection.updatePrivateNetwork(isEnabled: false, host: ""), .storageFailed)
+        XCTAssertFalse(connection.isConnected)
+        XCTAssertNil(connection.trustedMacIdentitySummary)
+    }
+
     func testConnectionLossEndsSessionAndRemovesReceiver() async throws {
         var connected = true
         var receiver: ((WristControlCommand) -> WristControlReceipt)?

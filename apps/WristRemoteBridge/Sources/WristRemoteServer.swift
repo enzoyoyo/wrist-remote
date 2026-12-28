@@ -311,6 +311,7 @@ struct WristRemoteClientSnapshot: Equatable, Identifiable {
     let name: String
     let role: String
     let transport: String
+    var watchReturnAt: Date? = nil
 }
 
 /// Shared by the live attach/approve/close paths, not just test fixtures.
@@ -404,7 +405,7 @@ final class WristRemoteServer {
     static let maximumApprovedClientCount = 4
     static let handshakeTimeoutSeconds: TimeInterval = 30
     static let identityUnavailableDetail =
-        "无法读取腕上遥控桥的长期身份；请解锁 Mac 后重试。为保护已配对设备，服务不会自动更换身份。"
+        "无法读取「智表」的配对身份。请解锁 Mac 后重试。为保护已配对设备，服务不会自动更换身份。"
 
     enum Status: Equatable {
         case stopped
@@ -454,6 +455,9 @@ final class WristRemoteServer {
     private var shouldRun = false
     private var listener: NWListener?
     private var lanLocalEndpoint: NWEndpoint?
+    private var phonePairingLink: URL?
+    private var lanStatus: Status = .stopped
+    private var publishedReaders: [WristControlTarget] = []
     private var lanRetryWorkItem: DispatchWorkItem?
     private var directHTTPServer: WristDirectBridgeHTTPServer?
     private var directHTTPEndpoint: NWEndpoint?
@@ -480,6 +484,8 @@ final class WristRemoteServer {
     var onTailnetStatus: ((TailnetStatus) -> Void)?
     var onDirectBridgeConfiguration: ((WristDirectBridgeConfiguration?) -> Void)?
     var onClientSnapshots: (([WristRemoteClientSnapshot]) -> Void)?
+    var onPhonePairingLink: ((URL?) -> Void)?
+    var onReadingTargets: (([WristControlTarget]) -> Void)?
     var onApprovalRequested: ApprovalHandler?
     var onApprovalCancelled: (() -> Void)?
     var isIdentityTrusted: ((String) -> Bool)?
@@ -552,6 +558,19 @@ final class WristRemoteServer {
         }
     }
 
+    /// Serialize with client approvals and stop(). Never clear persisted
+    /// trust while a connection or a delayed approval can still use it.
+    func revokePairingsWhenStopped(using preferences: BridgePreferences,
+                                   completion: @escaping (Bool) -> Void) {
+        queue.async { [weak self] in
+            guard let self, !shouldRun, clients.isEmpty, pendingApprovalID == nil else {
+                completion(false)
+                return
+            }
+            completion(preferences.revokePairedDevices())
+        }
+    }
+
     func setTailnetAccessEnabled(_ enabled: Bool) {
         queue.async { [weak self] in
             guard let self, tailnetAccessEnabled != enabled else { return }
@@ -569,6 +588,8 @@ final class WristRemoteServer {
             listener?.cancel()
             listener = nil
             lanLocalEndpoint = nil
+            setPhonePairingLink(nil)
+            lanStatus = .stopped
             lanRetryWorkItem?.cancel()
             lanRetryWorkItem = nil
             directHTTPServer?.stop()
@@ -580,10 +601,16 @@ final class WristRemoteServer {
             tailnetListener?.cancel()
             tailnetListener = nil
             tailnetLocalEndpoint = nil
+            if pendingApprovalID != nil {
+                pendingApprovalID = nil
+                onApprovalCancelled?()
+            }
+            if let owner = rawGestureOwnership.ownerID { releaseRawGestureOwner(owner) }
             let currentClients = Array(clients.values)
             clients.removeAll()
             clientRoutes.removeAll()
             currentClients.forEach { $0.cancel() }
+            publishReadingTargets()
             voiceOwnership = WristRemoteVoiceOwnership()
             publish(.stopped)
             publishTailnet(.disabled)
@@ -719,6 +746,8 @@ final class WristRemoteServer {
         if WristRemoteLocalListenerLifecyclePolicy.needsRebind(previous: lanLocalEndpoint, current: currentEndpoint) {
             listener?.cancel()
             listener = nil
+            setPhonePairingLink(nil)
+            lanStatus = .starting
             lanLocalEndpoint = currentEndpoint
             cancelClients(on: .lan)
         }
@@ -729,12 +758,12 @@ final class WristRemoteServer {
             hasLANListener: listener != nil, hasHTTPListener: directHTTPServer != nil
         ), execute: healthCheck)
         guard listener == nil else { return }
-        publish(.starting)
+        updateLANStatus(.starting)
         do {
             let parameters = NWParameters.tcp
             parameters.includePeerToPeer = true
             guard let localEndpoint = currentEndpoint else {
-                publish(.failed("未找到可安全监听的本地局域网地址。"))
+                updateLANStatus(.failed("未找到可用的局域网地址。请连接 Wi-Fi 或有线网络，再重新检查。"))
                 return
             }
             parameters.requiredLocalEndpoint = localEndpoint
@@ -746,30 +775,61 @@ final class WristRemoteServer {
                 )
             }
             listener.stateUpdateHandler = { [weak self, weak listener] state in
-                guard let self, listener === self.listener else { return }
+                guard let self, let listener, listener === self.listener, self.shouldRun else { return }
                 switch state {
                 case .ready:
                     self.logger.notice("LAN listener ready on port \(Self.port, privacy: .public)")
-                    self.publishConnectionStatus()
+                    if case let .hostPort(host, port) = localEndpoint, port.rawValue == Self.port,
+                       let identity = self.serverIdentityPrivateKey {
+                        self.setPhonePairingLink(BridgePhonePairingLink.make(
+                            host: String(describing: host),
+                            publicKey: identity.publicKey.rawRepresentation.base64EncodedString(),
+                            name: Self.macName
+                        ))
+                    }
+                    self.updateLANStatus(.ready)
+                case let .waiting(error):
+                    self.setPhonePairingLink(nil)
+                    self.updateLANStatus(.failed(ListenFailure.describe(error, port: Self.port)))
+                    self.listener?.cancel()
+                    self.listener = nil
                 case let .failed(error):
+                    self.setPhonePairingLink(nil)
                     self.listener = nil
                     self.logger.error("LAN listener failed on port \(Self.port, privacy: .public): \(String(describing: error), privacy: .public)")
-                    self.publish(.failed(ListenFailure.describe(error, port: Self.port)))
+                    self.updateLANStatus(.failed(ListenFailure.describe(error, port: Self.port)))
                 case .cancelled:
-                    if self.listener != nil { self.publish(.stopped) }
+                    self.setPhonePairingLink(nil)
+                    self.listener = nil
+                    self.updateLANStatus(.stopped)
                 default:
                     break
                 }
             }
-            listener.newConnectionHandler = { [weak self] connection in
-                self?.accept(connection, route: .lan)
+            listener.newConnectionHandler = { [weak self, weak listener] connection in
+                guard let self, let listener, listener === self.listener, self.shouldRun else {
+                    connection.cancel()
+                    return
+                }
+                self.accept(connection, route: .lan)
             }
             self.listener = listener
             listener.start(queue: queue)
         } catch {
             logger.error("LAN listener could not be created: \(String(describing: error), privacy: .public)")
-            publish(.failed(ListenFailure.describe(error, port: Self.port)))
+            updateLANStatus(.failed(ListenFailure.describe(error, port: Self.port)))
         }
+    }
+
+    private func updateLANStatus(_ status: Status) {
+        lanStatus = status
+        publishConnectionStatus()
+    }
+
+    private func setPhonePairingLink(_ link: URL?) {
+        guard phonePairingLink != link else { return }
+        phonePairingLink = link
+        DispatchQueue.main.async { [weak self] in self?.onPhonePairingLink?(link) }
     }
 
     private func reconcileDirectHTTPListener() {
@@ -861,7 +921,7 @@ final class WristRemoteServer {
             parameters.requiredLocalEndpoint = endpoint
             let listener = try NWListener(using: parameters)
             listener.stateUpdateHandler = { [weak self, weak listener] state in
-                guard let self, listener === self.tailnetListener else { return }
+                guard let self, let listener, listener === self.tailnetListener, self.shouldRun else { return }
                 switch state {
                 case .ready:
                     self.publishTailnet(.ready)
@@ -879,8 +939,12 @@ final class WristRemoteServer {
                     break
                 }
             }
-            listener.newConnectionHandler = { [weak self] connection in
-                self?.accept(connection, route: .tailnet)
+            listener.newConnectionHandler = { [weak self, weak listener] connection in
+                guard let self, let listener, listener === self.tailnetListener, self.shouldRun else {
+                    connection.cancel()
+                    return
+                }
+                self.accept(connection, route: .tailnet)
             }
             tailnetListener = listener
             listener.start(queue: queue)
@@ -1034,16 +1098,19 @@ final class WristRemoteServer {
             }
             handler(button, phase, completion)
         }
+        client.onWatchReturn = { [weak self] in self?.publishClientSnapshots() }
+        client.onReadingChanged = { [weak self] in self?.publishReadingTargets() }
         client.controlTargetsProvider = { [weak self] in
             guard let self else { return [] }
-            return (self.controlTargetsProvider?() ?? []) + self.clients.values.compactMap { $0.activeReadingTarget }
+            return (self.controlTargetsProvider?() ?? []) + self.currentReadingTargets
         }
         client.onControlCommand = { [weak self] command, completion in
             if command.targetID.hasPrefix("reading-") {
-                guard let receiver = self?.clients.values.first(where: { $0.activeReadingTarget?.id == command.targetID }) else {
-                    completion(.init(id: command.id, accepted: false, detail: "阅读会话已结束或断线")); return
+                guard let self else {
+                    completion(.init(id: command.id, accepted: false, detail: "服务已停止"))
+                    return
                 }
-                receiver.sendReadingControl(command, completion: completion)
+                self.routeReadingControl(command, completion: completion)
                 return
             }
             guard let handler = self?.onControlCommand else {
@@ -1123,6 +1190,7 @@ final class WristRemoteServer {
             guard let self else { return }
             clients.removeValue(forKey: id)
             clientRoutes.removeValue(forKey: id)
+            publishReadingTargets()
             releaseRawGestureOwner(id)
             if WristRemoteClientAdmissionPolicy.resetsProfile(
                 wasApproved: wasApproved, remainingApprovedCount: clients.values.filter(\.hasApprovedSession).count
@@ -1161,7 +1229,42 @@ final class WristRemoteServer {
     private func publishConnectionStatus() {
         let names = clients.values.filter(\.hasApprovedSession).map(\.deviceName).sorted()
         if !names.isEmpty { publish(.connected(names.joined(separator: "、"))) }
-        else if shouldRun { publish(.ready) }
+        else if shouldRun { publish(lanStatus) }
+    }
+
+    private var currentReadingTargets: [WristControlTarget] {
+        let targets = clients.values.compactMap { $0.activeReadingTarget }
+        return Dictionary(grouping: targets, by: \.id).values
+            .compactMap { $0.count == 1 ? $0.first : nil }.sorted { $0.id < $1.id }
+    }
+
+    private func publishReadingTargets() {
+        let targets = currentReadingTargets
+        guard publishedReaders != targets else { return }
+        publishedReaders = targets
+        DispatchQueue.main.async { [weak self] in self?.onReadingTargets?(targets) }
+    }
+
+    func sendReadingControl(_ command: WristControlCommand, completion: @escaping (WristControlReceipt) -> Void) {
+        queue.async { [weak self] in
+            guard let self else {
+                completion(.init(id: command.id, accepted: false, detail: "服务已停止"))
+                return
+            }
+            self.routeReadingControl(command, completion: completion)
+        }
+    }
+
+    private func routeReadingControl(_ command: WristControlCommand, completion: @escaping (WristControlReceipt) -> Void) {
+        let receivers = clients.values.filter { $0.activeReadingTarget?.id == command.targetID }
+        guard shouldRun, command.isValid(now: Int64(Date().timeIntervalSince1970 * 1_000)),
+              WristReadingSessionState.actions.contains(command.action),
+              receivers.count == 1, let receiver = receivers.first,
+              receiver.activeReadingTarget?.actions.contains(command.action) == true else {
+            completion(.init(id: command.id, accepted: false, detail: "请重新选择有效的阅读会话"))
+            return
+        }
+        receiver.sendReadingControl(command, completion: completion)
     }
 
     private func publishClientSnapshots() {
@@ -1170,7 +1273,8 @@ final class WristRemoteServer {
                 id: client.sessionIdentifier,
                 name: client.deviceName,
                 role: WristRemoteHandshake.clientRole,
-                transport: client.transportName
+                transport: client.transportName,
+                watchReturnAt: client.watchReturnAt
             )
         }.sorted { $0.id < $1.id }
         DispatchQueue.main.async { [weak self] in self?.onClientSnapshots?(snapshots) }
@@ -1181,11 +1285,14 @@ final class WristRemoteServer {
     }
 
     private static var serviceName: String {
-        "\(macName) · Wrist Remote"
+        "\(macName) · 智表"
     }
 
     private static var macName: String {
-        Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+        let raw = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+        let name = String(raw.components(separatedBy: .controlCharacters).joined().prefix(80))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? "Mac" : name
     }
 
     private static var appVersion: String? {
@@ -1202,6 +1309,9 @@ final class WristRemoteServerClient {
 
     private let transport: WristRemoteSessionTransport
     let sessionIdentifier = UUID().uuidString
+    private var watchLink = WristWatchReturnCheck()
+    private(set) var watchReturnAt: Date?
+    var onWatchReturn: (() -> Void)?
     private let logger = AppLog.logger("server")
     private let queue: DispatchQueue
     private let serverIdentityPrivateKey: P256.Signing.PrivateKey // gitleaks:allow
@@ -1216,13 +1326,13 @@ final class WristRemoteServerClient {
     private var internetRelayProvisioning: String?
     private var directBridgeConfiguration: WristDirectBridgeConfiguration?
     private var currentWatchProfile: WatchActionProfileWire?
-    private var handledButtonRequestIDs: [String: Int64] = [:]
+    private var handledButtonRequestIDs = WristButtonRequestHistory()
     private var receiveBuffer = Data()
     private var sessionKey: SymmetricKey?
     private var secureChannel = WristBridgeSecureChannel()
     private var identityFingerprint: String?
     private var pendingName: String?
-    private var connectedDeviceName = "Wrist Remote"
+    private var connectedDeviceName = "智表"
     private var pendingPairingCode: String?
     private var didReceiveHello = false
     private var didReceiveClientAuthentication = false
@@ -1714,7 +1824,7 @@ final class WristRemoteServerClient {
         requestedApproval = true
         let trimmedName = message.deviceName?.trimmingCharacters(in: .whitespacesAndNewlines)
         pendingName = trimmedName.flatMap { $0.isEmpty ? nil : String($0.prefix(80)) } ?? "iPhone"
-        connectedDeviceName = pendingName ?? "Wrist Remote"
+        connectedDeviceName = pendingName ?? "智表"
         pendingPairingCode = sessionKey.map(Self.pairingCode)
         finishSessionSetup()
     }
@@ -1802,7 +1912,18 @@ final class WristRemoteServerClient {
             guard BridgeWireMessage.isValidProbeID(message.probeID),
                   let probeID = message.probeID
             else { return }
-            sendSecure(BridgeWireMessage(type: "livenessAck", probeID: probeID, controlTargets: controlTargetsProvider?() ?? []))
+            var reply = BridgeWireMessage(type: "livenessAck", probeID: probeID,
+                                           controlTargets: controlTargetsProvider?() ?? [])
+            if !isDirectHTTP, message.inputSource == BridgeWireMessage.appleWatchInputSource {
+                let result = watchLink.issue(previous: message.requestID)
+                reply.requestID = result.id
+                reply.watchReturnConfirmed = result.returned
+                if result.returned {
+                    watchReturnAt = Date()
+                    onWatchReturn?()
+                }
+            }
+            sendSecure(reply)
 
         case "watchProfileUpdate":
             handleWatchProfileUpdate(message)
@@ -1813,7 +1934,14 @@ final class WristRemoteServerClient {
             } else if message.readingSessionCleared == false, let state = message.readingSession, state.isValid {
                 readingSession = state
                 readingHeartbeat = Date()
+            } else { return }
+            readingExpiry?.cancel()
+            if readingSession != nil {
+                let expiry = DispatchWorkItem { [weak self] in self?.onReadingChanged?() }
+                readingExpiry = expiry
+                queue.asyncAfter(deadline: .now() + 5.1, execute: expiry)
             }
+            onReadingChanged?()
 
         case "readingControlResult":
             if let receipt = message.controlReceipt,
@@ -2087,7 +2215,7 @@ final class WristRemoteServerClient {
 
         case "command":
             // This service accepts only the dedicated Wrist Remote protocol.
-            sendOperationError("腕上遥控桥只接受 Apple Watch 独立映射事件。")
+            sendOperationError("无法识别这个操作，请使用手机或手表的遥控面板。")
 
         default:
             break
@@ -2108,7 +2236,7 @@ final class WristRemoteServerClient {
         if let retryReason = WatchProfileRuntimeUpdatePolicy.retryReason(for: voiceSession) {
             sendWatchProfileRejected(
                 revision: profile.revision,
-                detail: "语音进行中，独立映射保持不变；结束语音后将自动重试。",
+                detail: "语音进行中，当前按键保持不变。结束语音后将自动同步。",
                 retryReason: retryReason
             )
             return
@@ -2143,10 +2271,10 @@ final class WristRemoteServerClient {
                             detail = "无法安装映射。"
                         case .rejected:
                             retryReason = nil
-                            detail = "映射引用了腕上遥控桥中不存在的独立 App。"
+                            detail = "映射引用了智表中不存在的独立 App。"
                         case let .retryable(reason):
                             retryReason = reason
-                            detail = "语音进行中，独立映射保持不变；结束语音后将自动重试。"
+                            detail = "语音进行中，当前按键保持不变。结束语音后将自动同步。"
                         }
                         self.sendWatchProfileRejected(
                             revision: profile.revision,
@@ -2159,6 +2287,8 @@ final class WristRemoteServerClient {
         }
     }
 
+    var onReadingChanged: (() -> Void)?
+    private var readingExpiry: DispatchWorkItem?
     private var readingSession: WristReadingSessionState?
     private var readingHeartbeat = Date.distantPast
     private var readingCompletions: [UUID: (WristControlReceipt) -> Void] = [:]
@@ -2193,7 +2323,11 @@ final class WristRemoteServerClient {
         handler(command) { [weak self] receipt in
             self?.queue.async {
                 guard let self, !self.closed else { return }
-                self.sendSecure(BridgeWireMessage(type: "controlResult", requestID: command.id.uuidString, controlReceipt: receipt))
+                // The reader publishes its new position before acknowledging.
+                // Returning it here keeps the direct Watch controls in sync.
+                let targets = command.targetID.hasPrefix("reading-") ? self.controlTargetsProvider?() : nil
+                self.sendSecure(BridgeWireMessage(type: "controlResult", requestID: command.id.uuidString,
+                                                 controlReceipt: receipt, controlTargets: targets))
             }
         }
     }
@@ -2203,12 +2337,8 @@ final class WristRemoteServerClient {
               WristDirectBridgeProtocol.isCanonicalSessionID(requestID)
         else { sendOperationError("按键缺少有效请求编号。"); return }
         let now = Int64((Date().timeIntervalSince1970 * 1_000).rounded())
-        handledButtonRequestIDs = handledButtonRequestIDs.filter {
-            now >= $0.value && now - $0.value <= WristDirectBridgeProtocol.buttonCommitLifetimeMilliseconds
-        }
         guard WristDirectBridgeProtocol.isFreshButtonCommit(message, nowEpochMilliseconds: now),
-              handledButtonRequestIDs[requestID] == nil,
-              handledButtonRequestIDs.count < 256,
+              let id = UUID(uuidString: requestID),
               message.inputSource == "iPhone" || message.inputSource == BridgeWireMessage.appleWatchInputSource,
               let command = message.command, let button = WristRemoteButton(rawValue: command),
               let rawTrigger = message.buttonTrigger, let trigger = WristRemoteTrigger(rawValue: rawTrigger),
@@ -2216,7 +2346,8 @@ final class WristRemoteServerClient {
               let issuedAt = message.issuedAtEpochMilliseconds,
               watchProfileSession.accepts(inputSource: BridgeWireMessage.appleWatchInputSource, revision: revision),
               currentWatchProfile == watchProfileSession.acceptedProfile,
-              let onWatchButtonTrigger
+              let onWatchButtonTrigger,
+              handledButtonRequestIDs.insert(id, now: now)
         else {
             sendSecure(BridgeWireMessage(
                 type: "buttonTriggerResult", detail: "按键已过期、已处理，或映射尚未确认。",
@@ -2224,7 +2355,6 @@ final class WristRemoteServerClient {
             ))
             return
         }
-        handledButtonRequestIDs[requestID] = now
         onWatchButtonTrigger(button, trigger, revision, issuedAt) { [weak self] accepted in
             self?.queue.async {
                 guard let self, !self.closed else { return }
@@ -2394,7 +2524,10 @@ final class WristRemoteServerClient {
     private func close() {
         guard !closed else { return }
         closed = true
+        readingExpiry?.cancel()
+        readingExpiry = nil
         readingSession = nil
+        onReadingChanged?()
         let pendingReading = readingCompletions
         readingCompletions.removeAll()
         for (id, reply) in pendingReading { reply(.init(id: id, accepted: false, detail: "阅读设备已断线")) }

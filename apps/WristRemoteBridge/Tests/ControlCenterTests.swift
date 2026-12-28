@@ -6,9 +6,7 @@ import XCTest
 @MainActor
 final class ControlCenterTests: XCTestCase {
     func testPreviewAudioSettingsUseOnlyTheInjectedDefaults() throws {
-        let suiteName = "wristremote.preview.test." + UUID().uuidString
-        let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { suite.removePersistentDomain(forName: suiteName) }
+        let suite = try temporaryBridgeDefaults().store
         let key = "WristRemote.liveAudioOutputUID"
         let original = UserDefaults.standard.string(forKey: key)
         let model = BridgeAppModel(preferences: BridgePreferences(defaults: suite, trustedIdentityStore: TestPreviewIdentityStore()),

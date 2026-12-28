@@ -12,6 +12,14 @@ Microphone audio is captured only after an explicit Watch interaction. Foregroun
 
 Codex speech is a separate path and does not use macOS Speech recognition or the clipboard. The Watch sends bounded PCM packets over the live authenticated route. The Mac writes them to a temporary WAV inside a Bridge-owned directory with permissions `0700`; the file is set to `0600` and is limited to two minutes. Using the current Codex ChatGPT login, Bridge submits this audio to Codex's first-party transcription endpoint (`https://chatgpt.com/backend-api/transcribe`) and queues the returned text to the exact selected task. This requires internet access; it is not on-device transcription. The login token is obtained from the local app-server and kept only in memory; redirects and disk HTTP caches are disabled. Credentials, transcript, file path and audio bytes are excluded from logs and idempotency ledgers. Cancelled or disconnected captures are deleted, finalized recordings are deleted after transcription/submission returns, and Bridge startup removes only its own stale `watch-*.wav` files after 24 hours.
 
+## Pairing, recordings and reading sessions
+
+Pairing links and QR codes contain connection details. Copying a link places it on the system pasteboard, where other software running as the same user may read it. Share it only between your own devices. The phone and direct Watch client have separate trust records. Revoking all device access on Mac leaves saved recordings and button profiles in place.
+
+Save Recording stores completed M4A files under `Library/Application Support/<Bridge Bundle ID>/Recordings` in the Mac user's home directory. The recent list shows five items. Older files remain on disk. Use the audio panel to open the folder and remove unwanted files in Finder. Wireless microphone mode streams to the selected virtual output. Receiving software may process and store that audio.
+
+The full script stays on the reading device. Its session ID, title, paragraph index, count, playback state and speed go to the Mac. Paired controllers can see the target name and progress. Avoid sensitive details in session titles.
+
 ## Optional Tailscale private network
 
 Private-network mode stores an enabled flag and the Mac's validated official Tailscale IP in the iPhone Keychain. In the private-only build, DNS names, URLs, ports, credentials, public IPs, and unrelated private IPs are rejected. Its only Tailscale-specific Mac preference is whether the independent listener is enabled. Separately from Tailscale configuration, the Mac Keychain stores its direct-protocol identity and trusted iPhone fingerprints, while the iPhone Keychain stores the pinned Mac fingerprint. Wrist Remote does not store Tailscale account credentials, authentication keys, tailnet policy, or Termius SSH credentials.

@@ -35,17 +35,56 @@ final class BridgePreferencesTests: XCTestCase {
     private var suiteName = ""
     private var defaults: UserDefaults!
 
-    override func setUp() {
-        super.setUp()
-        suiteName = "dev.wristremote.bridge.tests.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)
-        defaults.removePersistentDomain(forName: suiteName)
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        let suite = try temporaryBridgeDefaults()
+        suiteName = suite.name
+        defaults = suite.store
     }
 
-    override func tearDown() {
-        defaults.removePersistentDomain(forName: suiteName)
-        defaults = nil
-        super.tearDown()
+    func testPreferenceFixturePersistsOnlyInsideItsTemporaryDirectory() throws {
+        defaults.set("temporary", forKey: "probe")
+        XCTAssertTrue(defaults.synchronize())
+        let path = URL(fileURLWithPath: suiteName)
+        let directory = path.deletingLastPathComponent().deletingLastPathComponent()
+        XCTAssertEqual(directory.resolvingSymlinksInPath(), FileManager.default.temporaryDirectory.resolvingSymlinksInPath())
+        XCTAssertEqual(UserDefaults(suiteName: suiteName)?.string(forKey: "probe"), "temporary")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path.appendingPathExtension("plist").path))
+    }
+
+    func testRevokingAfterStopClearsOnlyTrustAndPreventsLegacyReimport() async {
+        let identities = InMemoryTrustedIdentityFingerprintStore()
+        identities.fingerprints = ["first", "second"]
+        let prefs = BridgePreferences(defaults: defaults, trustedIdentityStore: identities)
+        prefs.tailnetAccessEnabled = true
+        defaults.set(["legacy"], forKey: BridgePreferences.trustedIdentityFingerprintsKey)
+        let server = WristRemoteServer()
+        server.stop()
+        let cleared = await withCheckedContinuation { continuation in
+            server.revokePairingsWhenStopped(using: prefs) { continuation.resume(returning: $0) }
+        }
+        XCTAssertTrue(cleared)
+        XCTAssertEqual(identities.saveCallCount, 1)
+        XCTAssertTrue(identities.fingerprints.isEmpty)
+        XCTAssertTrue(prefs.tailnetAccessEnabled)
+        let nextLaunch = BridgePreferences(defaults: defaults, trustedIdentityStore: identities)
+        XCTAssertTrue(nextLaunch.trustedIdentityFingerprints.isEmpty)
+        XCTAssertNil(defaults.object(forKey: BridgePreferences.trustedIdentityFingerprintsKey))
+    }
+
+    func testRevocationFailsClosedWhenKeychainIsUnavailableOrWriteFails() {
+        let identities = InMemoryTrustedIdentityFingerprintStore()
+        identities.loadResult = .unavailable
+        let prefs = BridgePreferences(defaults: defaults, trustedIdentityStore: identities)
+        XCTAssertFalse(prefs.revokePairedDevices())
+        XCTAssertEqual(identities.saveCallCount, 0)
+        identities.fingerprints = ["trusted"]
+        identities.allowsSaving = false
+        XCTAssertFalse(prefs.revokePairedDevices())
+        XCTAssertTrue(prefs.trusts("trusted"))
+        identities.allowsSaving = true
+        XCTAssertTrue(prefs.revokePairedDevices())
+        XCTAssertTrue(prefs.trustedIdentityFingerprints.isEmpty)
     }
 
     func testPersistsOnlyBridgeOwnedKeys() {
@@ -249,6 +288,27 @@ final class BridgePreferencesTests: XCTestCase {
             XCTAssertEqual(fingerprints, expected)
         case .notFound, .unavailable:
             XCTFail("Valid JSON from Keychain must remain readable")
+        }
+    }
+
+    func testSelectingAnApplicationKeepsStableIDsAndDoesNotEraseExistingBindings() throws {
+        let original = try XCTUnwrap(BridgePreferences.applicationSelection(
+            displayName: "studio.apple.app", bundleIdentifier: "org.example.studio",
+            path: "/Applications/studio.apple.app", existing: []))
+        XCTAssertEqual(original.first?.title, "studio.apple")
+        let moved = try XCTUnwrap(BridgePreferences.applicationSelection(
+            displayName: "Studio", bundleIdentifier: "org.example.studio",
+            path: "/Applications/Studio.app", existing: original))
+        XCTAssertEqual(moved.count, 1)
+        XCTAssertEqual(moved.first?.id, original.first?.id)
+        XCTAssertEqual(moved.first?.title, "Studio")
+        XCTAssertEqual(BridgePreferences.applicationSelection(
+            displayName: "Studio", bundleIdentifier: "org.example.studio",
+            path: "/Applications/Studio.app", existing: moved), moved)
+        for invalid in [".app", "Bad\nTitle", String(repeating: "x", count: 81)] {
+            XCTAssertNil(BridgePreferences.applicationSelection(
+                displayName: invalid, bundleIdentifier: "org.example.studio",
+                path: "/Applications/Studio.app", existing: moved))
         }
     }
 

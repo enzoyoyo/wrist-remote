@@ -143,7 +143,7 @@ enum WristInternetRelayHTTPError: LocalizedError, Equatable {
         case .invalidRequest: return "公网请求无效"
         case .invalidResponse: return "公网中继返回无效数据"
         case .notAuthorized: return "公网遥控凭证已失效，请在局域网内重新连接一次"
-        case .bridgeOffline: return "Mac 或腕上遥控桥当前离线"
+        case .bridgeOffline: return "Mac 上的「智表」当前离线"
         case .busy: return "公网中继繁忙，请稍后重试"
         case .expired: return "公网按键已过期，本次未执行"
         case let .server(code): return "公网中继错误（\(code)）"

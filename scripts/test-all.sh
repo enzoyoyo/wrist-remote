@@ -14,13 +14,14 @@ trap '/bin/rm -rf -- "$TEMP_ROOT"' EXIT
 (
   cd "$REPO_ROOT/apps/WristRemote"
   xcodegen generate --spec project.yml
-  swift test
+  swift test -j 3
 )
 
 (
   cd "$REPO_ROOT/apps/WristRemoteBridge"
   xcodegen generate --spec project.yml
   xcodebuild \
+    -jobs 3 \
     -project WristRemoteBridge.xcodeproj \
     -scheme WristRemoteBridge \
     -configuration Debug \

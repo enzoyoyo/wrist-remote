@@ -6,6 +6,19 @@ import XCTest
 
 @MainActor
 final class WristBridgeConnectionTests: XCTestCase {
+    func testChangingWatchesClearsOnlyTheWatchHistory() async {
+        let link = WristBridgeConnection(networkingEnabled: false)
+        let stamp = Date()
+        link.installRemoteFixture(revision: 2, lastWatchReturn: stamp)
+        XCTAssertEqual(link.lastWatchReturnAt, stamp)
+        link.resetWatchSession()
+        XCTAssertNil(link.lastWatchReturnAt)
+        XCTAssertTrue(link.isPhoneRemoteReady(revision: 2))
+        let reply = await link.requestControlTargets(previous: UUID().uuidString)
+        XCTAssertFalse(reply.watchReturnConfirmed)
+        XCTAssertNil(link.lastWatchReturnAt)
+    }
+
     func testTransportIdentityIsDedicatedToWristRemoteBridge() {
         XCTAssertEqual(WristBridgeWireMessage.serviceType, "_wristremote._tcp")
         XCTAssertEqual(
@@ -804,6 +817,36 @@ final class WristBridgeConnectionTests: XCTestCase {
         XCTAssertTrue(queue.timeout(revision: 5))
         XCTAssertNil(queue.pendingRevision)
         XCTAssertEqual(queue.request(5), 5)
+    }
+
+    func testProfileTimeoutSendsOnlyLatestEditAndRetainsItsRetryBudget() {
+        var queue = WristBridgeConnection.ProfileRevisionQueue()
+        XCTAssertEqual(queue.request(5), 5)
+        XCTAssertNil(queue.request(6))
+        XCTAssertNil(queue.request(7))
+        XCTAssertEqual(queue.handleTimeout(revision: 5, retryAvailable: false), .send(7, isRetry: false))
+        XCTAssertEqual(queue.pendingRevision, 7)
+        XCTAssertEqual(queue.complete(type: "watchProfileReady", revision: 5), .stale)
+        XCTAssertEqual(queue.handleTimeout(revision: 5, retryAvailable: true), .ignored)
+        XCTAssertEqual(queue.handleTimeout(revision: 7, retryAvailable: true), .send(7, isRetry: true))
+        XCTAssertEqual(queue.handleTimeout(revision: 7, retryAvailable: false), .exhausted)
+        XCTAssertNil(queue.acceptedRevision)
+        XCTAssertNil(queue.pendingRevision)
+        XCTAssertEqual(queue.request(7), 7)
+        XCTAssertEqual(queue.complete(type: "watchProfileReady", revision: 7), .ready(nextRevision: nil))
+        XCTAssertEqual(queue.acceptedRevision, 7)
+        XCTAssertEqual(queue.handleTimeout(revision: 7, retryAvailable: true), .ignored)
+    }
+
+    func testProfileTimeoutAfterDisconnectionDoesNotRestartSync() {
+        var queue = WristBridgeConnection.ProfileRevisionQueue()
+        XCTAssertEqual(queue.request(42), 42)
+        XCTAssertNil(queue.request(43))
+        queue.reset()
+        XCTAssertEqual(queue.handleTimeout(revision: 42, retryAvailable: true), .ignored)
+        XCTAssertNil(queue.desiredRevision)
+        XCTAssertNil(queue.pendingRevision)
+        XCTAssertNil(queue.acceptedRevision)
     }
 
     func testUnsolicitedRejectionInvalidatesAcceptedRevision() {

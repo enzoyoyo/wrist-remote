@@ -57,6 +57,31 @@ final class WristControlProtocolTests: XCTestCase {
         XCTAssertTrue(gate.accept(.init(action: .click, issuedAt: 40_000), now: 40_000))
     }
 
+    func testSustainedDragDoesNotBlockTheNextClick() {
+        var gate = WristControlReplayGate()
+        for tick in 0..<2_500 {
+            let time = 30_000 + Int64(tick) * 8
+            let move = WristControlCommand(action: .pointer, x: 1, issuedAt: time)
+            XCTAssertTrue(gate.accept(move, now: time))
+            XCTAssertFalse(gate.accept(move, now: time))
+        }
+        let click = WristControlCommand(action: .click, issuedAt: 50_000)
+        XCTAssertTrue(gate.accept(click, now: 50_000))
+        XCTAssertFalse(gate.accept(click, now: 50_000))
+    }
+
+    func testCapacityNeverEvictsAnUnexpiredControl() {
+        var gate = WristControlReplayGate()
+        let first = WristControlCommand(action: .click, issuedAt: 20_000)
+        XCTAssertTrue(gate.accept(first, now: 20_000))
+        for _ in 1..<WristControlReplayGate.limit {
+            XCTAssertTrue(gate.accept(.init(action: .pointer, x: 1, issuedAt: 20_000), now: 20_000))
+        }
+        XCTAssertFalse(gate.accept(.init(action: .click, issuedAt: 20_000), now: 20_000))
+        XCTAssertFalse(gate.accept(first, now: 20_000))
+        XCTAssertTrue(gate.accept(.init(action: .click, issuedAt: 30_000), now: 30_000))
+    }
+
     func testReplayCannotReturnAfterClockMovesBackwards() {
         var gate = WristControlReplayGate()
         let command = WristControlCommand(action: .click, issuedAt: 19_000)
@@ -81,6 +106,47 @@ final class WristControlProtocolTests: XCTestCase {
         let start = WristInternetRelayOperation(kind: .voiceStart, profileRevision: 1,
             streamID: UUID(), voiceIntent: .codexNativeDictation)
         XCTAssertNil(start.validated())
+    }
+
+    func testCatalogRetainsValidSinglePagesButDropsAmbiguousOrInvalidTargets() throws {
+        let target = WristReadingSessionState(id: UUID(), title: "提词", page: 0, pageCount: 1,
+                                              isPlaying: false, speed: 1).target
+        XCTAssertEqual(target.reading?.label, "1 / 1 · 1.0×")
+        XCTAssertTrue(target.actions.isEmpty)
+        let mac = WristControlTarget(id: "mac", name: "Mac", kind: .mac, detail: "", actions: [.click])
+        XCTAssertEqual(WristControlTarget.catalog([mac, target]), [mac, target])
+        XCTAssertEqual(WristControlTarget.catalog([mac, target, target]), [mac])
+        var invalid = target
+        invalid.reading = .init(page: 2, count: 1, playing: false, speed: 1)
+        XCTAssertEqual(WristControlTarget.catalog([mac, invalid]), [mac])
+        let wrong = WristControlTarget(id: "mac", name: "Wrong", kind: .television, detail: "", actions: [.playPause])
+        XCTAssertTrue(WristControlTarget.catalog([wrong]).isEmpty)
+        XCTAssertTrue(WristControlTarget.catalog([wrong, mac]).isEmpty)
+        let older = WristControlTarget(id: "reading-sample", name: "Legacy", kind: .readingSession, detail: "", actions: [.nextPage])
+        XCTAssertEqual(WristControlTarget.catalog([older]), [older])
+        let data = try JSONEncoder().encode(target)
+        XCTAssertEqual(try JSONDecoder().decode(WristControlTarget.self, from: data), target)
+    }
+
+    func testReaderPublishesOnlyAvailableControlsAndRestartsOnlyOnManualPlay() {
+        var state = WristReadingSessionState(id: UUID(), title: "测试", page: 0, pageCount: 2, isPlaying: false, speed: 1)
+        XCTAssertFalse(state.target.actions.contains(.previousPage))
+        XCTAssertFalse(state.perform(.previousPage))
+        XCTAssertTrue(state.perform(.sessionPlayPause))
+        XCTAssertTrue(state.perform(.nextPage))
+        XCTAssertFalse(state.isPlaying)
+        XCTAssertFalse(state.target.actions.contains(.nextPage))
+        XCTAssertTrue(state.perform(.sessionPlayPause))
+        XCTAssertTrue(state.isPlaying)
+        XCTAssertEqual(state.page, 0)
+        state.speed = 2
+        XCTAssertFalse(state.target.actions.contains(.sessionFaster))
+        state.speed = 0.5
+        XCTAssertFalse(state.perform(.sessionSlower))
+        state.pageCount = 1
+        state.isPlaying = false
+        XCTAssertTrue(state.target.actions.isEmpty)
+        XCTAssertFalse(state.perform(.sessionPlayPause))
     }
 
     func testReadingSessionControlsAreBoundedAndPreserveIdentity() {

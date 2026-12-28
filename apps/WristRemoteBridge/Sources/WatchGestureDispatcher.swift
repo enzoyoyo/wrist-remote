@@ -20,6 +20,13 @@ struct WatchGestureRecognizer {
 
     private var states: [WristRemoteButton: State] = [:]
 
+    func accepts(_ phase: WristRemoteButtonPhase, button: WristRemoteButton) -> Bool {
+        switch phase {
+        case .press: return states[button] == nil || states[button]?.waitingForSecondPress == true
+        case .release: return states[button]?.isPressed == true
+        }
+    }
+
     mutating func handle(
         _ phase: WristRemoteButtonPhase,
         button: WristRemoteButton,
@@ -112,6 +119,7 @@ final class WatchGestureDispatcher {
     private var generation: UInt64 = 0
     private(set) var profile: WatchActionProfileWire?
     var onBinding: ((WatchActionBindingWire) -> Bool)?
+    var onResult: ((WristRemoteButton, WristRemoteTrigger, Bool) -> Void)?
 
     @discardableResult
     func install(_ profile: WatchActionProfileWire) -> Bool {
@@ -122,15 +130,18 @@ final class WatchGestureDispatcher {
     }
 
     func handle(_ phase: WristRemoteButtonPhase, button: WristRemoteButton) -> Bool {
-        guard let bindings = profile?.bindings[button.rawValue] else { return false }
+        guard let bindings = profile?.bindings[button.rawValue],
+              bindings.values.contains(where: { $0.action != .disabled }) else { return false }
+        // An already cancelled touch may still deliver a release. Acknowledge
+        // cleanup without generating a second action.
+        guard recognizer.accepts(phase, button: button) else { return phase == .release }
         let commands = recognizer.handle(
             phase,
             button: button,
             recognizesDoubleClick: bindings[WristRemoteTrigger.doubleClick.rawValue]?.action != .disabled,
             recognizesLongPress: bindings[WristRemoteTrigger.longPress.rawValue]?.action != .disabled
         )
-        execute(commands, generation: generation)
-        return true
+        return execute(commands, generation: generation)
     }
 
     /// Executes a gesture already resolved on Apple Watch. Internet latency
@@ -139,7 +150,9 @@ final class WatchGestureDispatcher {
         guard let binding = profile?.bindings[button.rawValue]?[trigger.rawValue],
               binding.action != .disabled
         else { return false }
-        return onBinding?(binding) == true
+        let accepted = onBinding?(binding) == true
+        onResult?(button, trigger, accepted)
+        return accepted
     }
 
     func reset() {
@@ -161,11 +174,13 @@ final class WatchGestureDispatcher {
         recognizer.cancel(button)
     }
 
+    @discardableResult
     private func execute(
         _ commands: [WatchGestureRecognizer.Command],
         generation expectedGeneration: UInt64
-    ) {
-        guard generation == expectedGeneration else { return }
+    ) -> Bool {
+        guard generation == expectedGeneration else { return false }
+        var accepted = true
         for command in commands {
             switch command {
             case let .scheduleDoubleClickTimeout(button):
@@ -203,13 +218,10 @@ final class WatchGestureDispatcher {
             case let .cancelLongPressTimeout(button):
                 longPressTasks.removeValue(forKey: button)?.cancel()
             case let .trigger(button, trigger):
-                guard generation == expectedGeneration,
-                      let binding = profile?.bindings[button.rawValue]?[trigger.rawValue]
-                else {
-                    continue
-                }
-                _ = onBinding?(binding)
+                guard generation == expectedGeneration else { return false }
+                accepted = self.trigger(trigger, button: button) && accepted
             }
         }
+        return accepted
     }
 }

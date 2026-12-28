@@ -1,6 +1,9 @@
 import CryptoKit
 import Foundation
 import Security
+#if WRIST_BRIDGE_INTEGRATION_TESTS
+@testable import WristRemoteBridge
+#endif
 
 enum WristDirectBridgeClientError: LocalizedError, Equatable {
     case invalidConfiguration, invalidResponse, identityUnavailable, identityMismatch
@@ -387,7 +390,7 @@ final class WristDirectBridgeClient {
             if clear.type == "denied" {
                 throw WristDirectBridgeClientError.denied(clear.detail ?? "Mac 拒绝了手表连接")
             }
-            if let targets = clear.controlTargets { controlTargets = targets }
+            if let targets = clear.controlTargets { controlTargets = WristControlTarget.catalog(targets) }
             if clear.type == "ready" {
                 guard clear.protocolID == WristBridgeWireMessage.protocolID,
                       clear.serverRole == WristBridgeWireMessage.serverRole,
@@ -411,9 +414,9 @@ final class WristDirectBridgeClient {
                     pendingProfile = profile
                 }
                 supportsControlCenter = clear.capabilities?.contains(WristBridgeWireMessage.controlCenterCapability) == true
-                controlTargets = clear.controlTargets ?? []
+                controlTargets = WristControlTarget.catalog(clear.controlTargets ?? [])
                 macName = clear.deviceName ?? configuration?.serverName ?? "Mac"
-                applicationTitles = clear.watchApplicationTitles ?? [:]
+                applicationTitles = WatchActionProfileWire.applicationTitles(clear.watchApplicationTitles ?? [:])
             }
             if clear.type == "watchProfileRejected" {
                 snapshot = nil
@@ -436,7 +439,7 @@ final class WristDirectBridgeClient {
                 }
             }
             if clear.type == "watchApplicationTitles" {
-                applicationTitles = clear.watchApplicationTitles ?? [:]
+                applicationTitles = WatchActionProfileWire.applicationTitles(clear.watchApplicationTitles ?? [:])
                 if let current = snapshot {
                     snapshot = Snapshot(macName: current.macName, profile: current.profile,
                                         applicationTitles: applicationTitles)

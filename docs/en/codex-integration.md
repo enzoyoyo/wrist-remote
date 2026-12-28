@@ -88,4 +88,4 @@ Never commit a personal installation path. The bridge launches the fixed `app-se
 
 ## Disable
 
-Remove only the two Wrist Remote entries from Codex hook configuration to stop task-state synchronization. Watch remote buttons, foreground dictation, and unrelated input-device configuration do not depend on the Codex hook. If conversation sending is not needed, simply do not select a target or record; the project never sends Codex content in the background.
+Remove only the two 智表 entries from Codex hook configuration to stop task-state synchronization. Watch remote buttons, foreground dictation, and unrelated input-device configuration do not depend on the Codex hook. If conversation sending is not needed, simply do not select a target or record; the project never sends Codex content in the background.
