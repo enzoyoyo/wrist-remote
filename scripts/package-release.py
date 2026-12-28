@@ -158,20 +158,19 @@ def verify_mac(app, version, build):
 
 
 def build_mac(src, scratch):
+    # Strip local symbols and the debug map before the linker signs either
+    # slice. Rewriting a linked universal binary can invalidate __LINKEDIT.
     derived = scratch / "mac"
     run("xcodebuild", "-workspace", WORKSPACE, "-scheme", "WristRemoteBridge", "-configuration",
         "Release", "-destination", "generic/platform=macOS", "-derivedDataPath", derived,
         "-jobs", "3", "-quiet", "ARCHS=arm64 x86_64", "ONLY_ACTIVE_ARCH=NO",
         "WRISTREMOTE_BRIDGE_BUNDLE_IDENTIFIER=" + MAC_ID, "CODE_SIGNING_ALLOWED=NO",
-        "DEVELOPMENT_TEAM=", "ENABLE_HARDENED_RUNTIME=YES", "DEBUG_INFORMATION_FORMAT=dwarf",
+        "DEVELOPMENT_TEAM=", "ENABLE_HARDENED_RUNTIME=YES", "GCC_GENERATE_DEBUGGING_SYMBOLS=NO",
+        "OTHER_LDFLAGS=$(inherited) -Wl,-S,-x",
         "SWIFT_SERIALIZE_DEBUGGING_OPTIONS=NO", "build", cwd=src)
     app = scratch / "智表.app"
     shutil.copytree(derived / "Build/Products/Release/WristRemoteBridge.app", app,
                     symlinks=True, copy_function=shutil.copy)
-    exe = app / "Contents/MacOS/WristRemoteBridge"
-    # The arm64 linker can emit its own ad hoc signature even with signing off.
-    run("codesign", "--remove-signature", exe)
-    run("xcrun", "strip", "-S", "-x", exe)
     run("codesign", "--force", "--options", "runtime", "--timestamp=none", "--sign", "-", app)
     return app
 
