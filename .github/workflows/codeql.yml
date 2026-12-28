@@ -60,7 +60,8 @@ jobs:
     name: Swift
     if: ${{ github.repository_visibility == 'public' }}
     runs-on: macos-15
-    timeout-minutes: 50
+    # Trace every simulator and device build before running Swift queries.
+    timeout-minutes: 120
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
